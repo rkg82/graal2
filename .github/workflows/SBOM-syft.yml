@@ -1,0 +1,187 @@
+# .github/workflows/sbom.yml
+#
+# Generates SBOMs (SPDX + CycloneDX) for the repository source and, optionally,
+# a container image. Scans the SBOM for vulnerabilities, signs it with a GitHub
+# artifact attestation, and attaches it to GitHub Releases.
+#
+# Triggers:
+#   - push to main            -> generate, scan, attest
+#   - pull_request            -> generate + scan only (no signing on PRs)
+#   - release published       -> generate, scan, attest, upload to the release
+#   - manual (workflow_dispatch) / reusable (workflow_call)
+
+name: SBOM-Syft
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Optional container image to SBOM (e.g. ghcr.io/org/app:1.2.3). Leave blank for source only."
+        required: false
+        default: ""
+      fail-on-severity:
+        description: "Fail if vulnerabilities at/above this severity are found (none|low|medium|high|critical)"
+        required: false
+        default: "none"
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        required: false
+        default: ""
+      fail-on-severity:
+        type: string
+        required: false
+        default: "none"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ${{ inputs.image || '' }}
+  FAIL_ON: ${{ inputs.fail-on-severity || 'none' }}
+  # Sign only on trusted events (not PRs, which may come from forks)
+  ATTEST: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  sbom:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # upload release assets
+      id-token: write        # Sigstore OIDC for attestations
+      attestations: write    # store attestations
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set SBOM file names
+        id: names
+        run: |
+          repo="${GITHUB_REPOSITORY#*/}"
+          ref="${GITHUB_REF_NAME//\//-}"
+          echo "base=${repo}-${ref}" >> "$GITHUB_OUTPUT"
+
+      # ---- Source SBOMs ----------------------------------------------------
+      - name: Generate source SBOM (SPDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ steps.names.outputs.base }}.spdx.json
+          upload-artifact: false
+
+      - name: Generate source SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ steps.names.outputs.base }}.cdx.json
+          upload-artifact: false
+
+      # ---- Optional container image SBOM ----------------------------------
+      - name: Generate image SBOM (CycloneDX)
+        if: env.IMAGE != ''
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}
+          format: cyclonedx-json
+          output-file: ${{ steps.names.outputs.base }}-image.cdx.json
+          upload-artifact: false
+
+      # ---- Vulnerability scan of the SBOM ---------------------------------
+      - name: Scan SBOM for vulnerabilities (Grype)
+        id: scan
+        uses: anchore/scan-action@v6
+        with:
+          sbom: ${{ steps.names.outputs.base }}.cdx.json
+          fail-build: ${{ env.FAIL_ON != 'none' }}
+          severity-cutoff: ${{ env.FAIL_ON != 'none' && env.FAIL_ON || 'critical' }}
+          output-format: table
+
+      # ---- Quick summary in the job page ----------------------------------
+      - name: Job summary
+        if: always()
+        run: |
+          f="${{ steps.names.outputs.base }}.cdx.json"
+          if [ -f "$f" ]; then
+            count=$(jq '.components | length' "$f")
+            {
+              echo "### SBOM generated"
+              echo ""
+              echo "| File | Components |"
+              echo "|---|---|"
+              for s in ${{ steps.names.outputs.base }}*.json; do
+                if jq -e '.components' "$s" >/dev/null 2>&1; then
+                  n=$(jq '.components | length' "$s")
+                else
+                  n=$(jq '.packages | length' "$s")
+                fi
+                echo "| \`$s\` | $n |"
+              done
+              echo ""
+              echo "Source components (CycloneDX): **$count**"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # ---- Upload as workflow artifact ------------------------------------
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ steps.names.outputs.base }}
+          path: ${{ steps.names.outputs.base }}*.json
+          retention-days: 90
+
+      # ---- Sign (attest) the SBOM -----------------------------------------
+      # attest-sbom binds the SBOM to a subject artifact. For source-only repos
+      # we use a git archive of the exact commit as the subject.
+      - name: Create source archive (attestation subject)
+        if: env.ATTEST == 'true'
+        run: git archive --format=tar.gz -o "${{ steps.names.outputs.base }}-source.tar.gz" HEAD
+
+      - name: Attest source SBOM
+        if: env.ATTEST == 'true'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: ${{ steps.names.outputs.base }}-source.tar.gz
+          sbom-path: ${{ steps.names.outputs.base }}.cdx.json
+
+      # Image attestation needs the image's name (without tag) and digest.
+      # For private registries, add a docker/login-action step before this.
+      - name: Resolve image digest
+        id: img
+        if: env.ATTEST == 'true' && env.IMAGE != ''
+        run: |
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          name="${IMAGE%@*}"            # strip @digest if present
+          name="${name%:*}"             # strip :tag
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Attest image SBOM
+        if: env.ATTEST == 'true' && env.IMAGE != ''
+        uses: actions/attest-sbom@v2
+        with:
+          subject-name: ${{ steps.img.outputs.name }}
+          subject-digest: ${{ steps.img.outputs.digest }}
+          sbom-path: ${{ steps.names.outputs.base }}-image.cdx.json
+
+      # ---- Attach to GitHub Release ---------------------------------------
+      - name: Upload SBOMs to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" \
+            ${{ steps.names.outputs.base }}*.json \
+            ${{ steps.names.outputs.base }}-source.tar.gz \
+            --clobber
