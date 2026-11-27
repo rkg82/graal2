@@ -1,0 +1,172 @@
+# Manually triggered SBOM generation for the GraalVM source tree.
+#
+# Produces:
+#   graalvm-<version>-<sha>.cdx.json   CycloneDX 1.6 - Syft source scan + mx suite libraries
+#   graalvm-<version>-<sha>.spdx.json  SPDX 2.3      - Syft source scan (optional)
+#   grype-<...>.txt                    Vulnerability report for the CycloneDX SBOM (optional)
+#
+# Third-party build dependencies in this repo are declared in */mx.*/suite.py
+# ("libraries"), which Syft cannot read, so .github/scripts/mx_libraries_sbom.py
+# extracts them and merges them into the CycloneDX document.
+#
+# Run it from: Actions > SBOM > Run workflow
+
+name: SBOM
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to generate the SBOM for (blank = selected branch)"
+        required: false
+        default: ""
+      include-mx-libraries:
+        description: "Add third-party libraries declared in mx suite.py files"
+        type: boolean
+        default: true
+      spdx:
+        description: "Also produce an SPDX JSON SBOM (Syft source scan only)"
+        type: boolean
+        default: true
+      vulnerability-scan:
+        description: "Scan the CycloneDX SBOM with Grype"
+        type: boolean
+        default: true
+      fail-on-severity:
+        description: "Fail the run if vulnerabilities at or above this severity are found"
+        type: choice
+        options: [none, low, medium, high, critical]
+        default: none
+      retention-days:
+        description: "Days to keep the SBOM artifact"
+        required: false
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sbom:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Python
+        if: inputs.include-mx-libraries
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compute SBOM file names
+        id: names
+        run: |
+          version=$(python3 -I -c "import ast;t=ast.parse(open('sdk/mx.sdk/suite.py').read());d=[ast.literal_eval(n.value) for n in t.body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='suite'][0];print(d.get('version','dev'))" 2>/dev/null || echo dev)
+          sha=$(git rev-parse --short=12 HEAD)
+          echo "base=graalvm-${version}-${sha}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # ---- Source scan with Syft --------------------------------------------
+      - name: Syft source scan (CycloneDX)
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: syft.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Syft source scan (SPDX)
+        if: inputs.spdx
+        uses: anchore/sbom-action@v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: ${{ steps.names.outputs.base }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # ---- Add mx suite libraries ------------------------------------------
+      - name: Merge mx suite libraries into CycloneDX
+        env:
+          BASE: ${{ steps.names.outputs.base }}
+        run: |
+          if [ "${{ inputs.include-mx-libraries }}" = "true" ]; then
+            python3 -I .github/scripts/mx_libraries_sbom.py --root . \
+              --merge syft.cdx.json --output "${BASE}.cdx.json"
+          else
+            cp syft.cdx.json "${BASE}.cdx.json"
+          fi
+          # Stamp the root component with the GraalVM version and commit
+          jq --arg v "${{ steps.names.outputs.version }}" --arg c "${{ steps.names.outputs.sha }}" \
+            '.metadata.component.name = "graalvm"
+             | .metadata.component.version = $v
+             | .metadata.component.properties = ((.metadata.component.properties // []) + [{"name":"git:commit","value":$c}])' \
+            "${BASE}.cdx.json" > tmp.json && mv tmp.json "${BASE}.cdx.json"
+          rm -f syft.cdx.json
+
+      # ---- Vulnerability scan ----------------------------------------------
+      - name: Scan SBOM with Grype
+        id: scan
+        if: inputs.vulnerability-scan
+        uses: anchore/scan-action@v7.4.3
+        with:
+          sbom: ${{ steps.names.outputs.base }}.cdx.json
+          fail-build: ${{ inputs.fail-on-severity != 'none' }}
+          severity-cutoff: ${{ inputs.fail-on-severity != 'none' && inputs.fail-on-severity || 'critical' }}
+          output-format: table
+          output-file: grype-${{ steps.names.outputs.base }}.txt
+
+      # ---- Summary ---------------------------------------------------------
+      - name: Job summary
+        if: always()
+        env:
+          BASE: ${{ steps.names.outputs.base }}
+        run: |
+          f="${BASE}.cdx.json"
+          [ -f "$f" ] || exit 0
+          {
+            echo "### SBOM for GraalVM ${{ steps.names.outputs.version }} (\`${{ steps.names.outputs.sha }}\`)"
+            echo ""
+            echo "| Source | Components |"
+            echo "|---|---|"
+            echo "| Total (CycloneDX) | $(jq '.components | length' "$f") |"
+            echo "| mx suite libraries | $(jq '[.components[] | select(.properties[]?.name == "graal:mx:suite")] | length' "$f") |"
+            echo "| Maven (purl) | $(jq '[.components[] | select((.purl // "") | startswith("pkg:maven/"))] | length' "$f") |"
+            echo "| npm (purl) | $(jq '[.components[] | select((.purl // "") | startswith("pkg:npm/"))] | length' "$f") |"
+            echo "| PyPI (purl) | $(jq '[.components[] | select((.purl // "") | startswith("pkg:pypi/"))] | length' "$f") |"
+            if [ -f "${BASE}.spdx.json" ]; then
+              echo "| SPDX packages | $(jq '.packages | length' "${BASE}.spdx.json") |"
+            fi
+            if [ -f "grype-${BASE}.txt" ]; then
+              echo ""
+              echo "<details><summary>Grype findings</summary>"
+              echo ""
+              echo '```'
+              head -n 200 "grype-${BASE}.txt"
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sbom-${{ steps.names.outputs.base }}
+          path: |
+            ${{ steps.names.outputs.base }}.cdx.json
+            ${{ steps.names.outputs.base }}.spdx.json
+            grype-${{ steps.names.outputs.base }}.txt
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention-days }}
