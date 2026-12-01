@@ -20,6 +20,7 @@
 #   3. reads the distribution's `release` file to find the exact graal source
 #      commit and suites, checks that commit out, and merges the third-party mx
 #      libraries that are reachable from shipped (non-test) distributions
+#      (self-contained: the mx parsing is inline, no extra script file needed)
 #   4. marks GraalVM's own modules as first-party (optionally drops them)
 #   5. scans the SBOM with Grype, attests it against the archive digest, uploads
 #      it as a workflow artifact and optionally attaches it to a release
@@ -36,8 +37,8 @@ on:
       source:
         description: "Where the release artifacts come from"
         type: choice
-        options: [upstream, build-artifact]
-        default: upstream
+        options: [build-artifact, upstream]
+        default: build-artifact
       release-tag:
         description: "upstream: graalvm-ce-builds tag, e.g. jdk-25.0.1"
         required: false
@@ -47,7 +48,7 @@ on:
         required: false
         default: "linux-x64,linux-aarch64,macos-aarch64,windows-x64"
       run-id:
-        description: "build-artifact: run ID of a 'Build GraalVM' workflow run in this repo"
+        description: "build-artifact: run ID of a 'Build GraalVM' run (blank = latest successful run)"
         required: false
         default: ""
       artifact-name:
@@ -83,6 +84,8 @@ jobs:
   setup:
     name: Plan
     runs-on: ubuntu-latest
+    permissions:
+      actions: read          # look up the latest successful Build GraalVM run
     # After a build: only successful runs of this repo's own code
     if: >-
       github.event_name != 'workflow_run' ||
@@ -112,7 +115,14 @@ jobs:
           FAIL_ON: ${{ inputs.fail-on-severity || 'none' }}
           ATTEST: ${{ github.event_name == 'workflow_run' || inputs.attest }}
           ATTACH: ${{ inputs.attach-to-release }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$SOURCE" = "build-artifact" ] && [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-graalvm.yml \
+                       --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$RUN_ID" ] || { echo "::error::No successful 'Build GraalVM' run found; run it first or set run-id"; exit 1; }
+            echo "Using latest successful Build GraalVM run: $RUN_ID"
+          fi
           {
             echo "source=$SOURCE"
             echo "run-id=$RUN_ID"
@@ -124,7 +134,6 @@ jobs:
             echo "attach-to-release=$ATTACH"
           } >> "$GITHUB_OUTPUT"
           if [ "$SOURCE" = "build-artifact" ]; then
-            [ -n "$RUN_ID" ] || { echo "::error::run-id is required for source=build-artifact"; exit 1; }
             # build-graalvm.yml builds on ubuntu-22.04 (x64)
             echo 'matrix=["linux-x64"]' >> "$GITHUB_OUTPUT"
           else
@@ -152,13 +161,6 @@ jobs:
       SOURCE: ${{ needs.setup.outputs.source }}
       RUN_ID: ${{ needs.setup.outputs.run-id }}
     steps:
-      - name: Checkout SBOM scripts
-        uses: actions/checkout@v7.0.1
-        with:
-          path: tools
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
       # ---- 1. Get the release archive --------------------------------------
       - name: Download upstream release archive
         if: env.SOURCE == 'upstream'
@@ -258,14 +260,161 @@ jobs:
           SUITES: ${{ steps.meta.outputs.suites }}
           SRC_OK: ${{ steps.meta.outputs.commit != '' && steps.src.outcome == 'success' }}
         run: |
-          if [ "$SRC_OK" = "true" ]; then
-            python3 -I tools/.github/scripts/mx_libraries_sbom.py --root graal-src \
-              --shipped-only --suites "$SUITES" \
-              --merge syft.cdx.json --output "${BASE}.cdx.json"
-          else
+          if [ "$SRC_OK" != "true" ]; then
             echo "::warning::Could not resolve the graal source commit; SBOM contains Syft results only"
             cp syft.cdx.json "${BASE}.cdx.json"
+            exit 0
           fi
+          # Third-party libraries declared in the mx suite files (*/mx.*/suite.py),
+          # limited to those reachable from shipped (non-test) distributions.
+          # suite.py files are parsed with ast.literal_eval, never executed.
+          python3 -I - graal-src "$SUITES" syft.cdx.json "${BASE}.cdx.json" <<'PY'
+          import ast, glob, json, os, sys
+
+          root, suites_arg, in_path, out_path = sys.argv[1:5]
+
+          LICENSES = {
+              "BSD-new": "BSD-3-Clause", "BSD-simplified": "BSD-2-Clause", "UPL": "UPL-1.0",
+              "GPLv2": "GPL-2.0-only", "GPLv2-CPE": "GPL-2.0-only WITH Classpath-exception-2.0",
+              "Apache-2.0": "Apache-2.0", "Apache-2.0-LLVM": "Apache-2.0 WITH LLVM-exception",
+              "MIT": "MIT", "ICU": "ICU", "EPL-1.0": "EPL-1.0", "EPL-2.0": "EPL-2.0", "MPL-2.0": "MPL-2.0",
+              "LGPLv21": "LGPL-2.1-only", "CDDL": "CDDL-1.0", "PSF-License": "PSF-2.0", "zlib": "Zlib",
+          }
+          HASH_ALGS = {"sha1": "SHA-1", "sha256": "SHA-256", "sha512": "SHA-512"}
+          TEST_MARKERS = ("TEST", "BENCH", "JMH", "TCK", "MICROBENCH", "_DACAPO", "RENAISSANCE")
+          NESTED = ("os", "arch", "os_arch")
+
+          # ---- read mx suite definitions (parsed, never executed) ----------------------
+          suites = {}
+          for path in sorted(glob.glob(os.path.join(root, "*", "mx.*", "suite.py"))):
+              for node in ast.parse(open(path, encoding="utf-8").read()).body:
+                  if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "suite":
+                      s = ast.literal_eval(node.value)
+                      suites[s.get("name", os.path.basename(os.path.dirname(path))[3:])] = s
+
+          libs, projects, dists, lib_suite = {}, {}, {}, {}
+          for sname, s in suites.items():
+              for k, v in s.get("libraries", {}).items():
+                  libs[k] = v
+                  lib_suite.setdefault(k, sname)
+              projects.update(s.get("projects", {}))
+              dists.update(s.get("distributions", {}))
+
+          short = lambda n: n.split(":")[-1] if isinstance(n, str) else None
+
+          def deps(e, keys):
+              out = []
+              if not isinstance(e, dict):
+                  return out
+              for k in keys:
+                  out += [short(d) for d in (e.get(k) or []) if isinstance(d, str)]
+              for nk in NESTED:
+                  for sub in (e.get(nk) or {}).values() if isinstance(e.get(nk), dict) else []:
+                      out += deps(sub, keys)
+                      if isinstance(sub, dict):
+                          for subsub in sub.values():
+                              out += deps(subsub, keys)
+              return out
+
+          def layout_deps(e):
+              out = []
+              def walk(v):
+                  if isinstance(v, str):
+                      for p in ("dependency:", "extracted-dependency:"):
+                          if v.startswith(p):
+                              out.append(short(v[len(p):].split("/")[0]))
+                  elif isinstance(v, dict):
+                      if "source_type" in v and "dependency" in v:
+                          out.append(short(v["dependency"]))
+                      for x in v.values():
+                          walk(x)
+                  elif isinstance(v, list):
+                      for x in v:
+                          walk(x)
+              if isinstance(e, dict):
+                  walk(e.get("layout", {}))
+                  for nk in NESTED:
+                      if isinstance(e.get(nk), dict):
+                          walk([s.get("layout") for s in e[nk].values() if isinstance(s, dict)])
+              return out
+
+          def is_test(name, e):
+              if isinstance(e, dict) and (e.get("testDistribution") or e.get("testProject")):
+                  return True
+              return any(m in name.upper() for m in TEST_MARKERS)
+
+          # ---- libraries reachable from shipped (non-test) distributions --------------
+          roots_suites = {s for s in suites_arg.split(",") if s} or set(suites)
+          stack = [n for sn, s in suites.items() if sn in roots_suites
+                   for n, e in s.get("distributions", {}).items() if not is_test(n, e)]
+          seen, shipped = set(), set()
+          while stack:
+              n = stack.pop()
+              if n is None or n in seen:
+                  continue
+              seen.add(n)
+              if n in dists and not is_test(n, dists[n]):
+                  stack += deps(dists[n], ("dependencies", "distDependencies", "shadedDependencies")) + layout_deps(dists[n])
+              elif n in projects and not is_test(n, projects[n]):
+                  p = projects[n]
+                  stack += deps(p, ("dependencies", "shadedDependencies") + (("buildDependencies",) if p.get("native") else ()))
+              elif n in libs:
+                  shipped.add(n)
+                  stack += deps(libs[n], ("dependencies",))
+
+          # ---- CycloneDX components ---------------------------------------------------
+          def component(sname, name, lib):
+              props = [{"name": "graal:mx:suite", "value": sname}, {"name": "graal:mx:library", "value": name}]
+              mvn = lib.get("maven")
+              if isinstance(mvn, dict) and "artifactId" in mvn:
+                  g, a, v = mvn.get("groupId", ""), mvn["artifactId"], str(mvn.get("version", ""))
+                  purl = f"pkg:maven/{g}/{a}" + (f"@{v}" if v else "") + (f"?classifier={mvn['classifier']}" if mvn.get("classifier") else "")
+                  c = {"type": "library", "group": g, "name": a, "purl": purl, "bom-ref": purl}
+                  if v:
+                      c["version"] = v
+              elif lib.get("urls"):
+                  c = {"type": "library", "name": name, "bom-ref": f"mx:{sname}:{name}"}
+                  if lib.get("version"):
+                      c["version"] = str(lib["version"])
+                  refs = []
+                  for u in lib["urls"]:
+                      u = u.replace("{version}", str(lib.get("version", "")))
+                      if "{" in u:   # placeholder such as {host}, resolved only at build time
+                          props.append({"name": "graal:mx:url-template", "value": u})
+                      else:
+                          refs.append({"type": "distribution", "url": u})
+                  if refs:
+                      c["externalReferences"] = refs
+              else:
+                  return None
+              lic = lib.get("license")
+              if lic:
+                  c["licenses"] = []
+                  for l in lic if isinstance(lic, list) else [lic]:
+                      spdx = LICENSES.get(l)
+                      c["licenses"].append({"expression": spdx} if spdx and " " in spdx
+                                           else {"license": {"id": spdx} if spdx else {"name": l}})
+              d = lib.get("digest", "")
+              if ":" in d and d.split(":", 1)[0] in HASH_ALGS:
+                  c["hashes"] = [{"alg": HASH_ALGS[d.split(":", 1)[0]], "content": d.split(":", 1)[1]}]
+              c["properties"] = props
+              return c
+
+          bom = json.load(open(in_path, encoding="utf-8"))
+          existing = bom.setdefault("components", [])
+          keys = {c.get("purl") or c.get("name") for c in existing}
+          added = 0
+          for sname, s in suites.items():
+              for name, lib in sorted(s.get("libraries", {}).items()):
+                  if name in shipped and isinstance(lib, dict) and lib_suite.get(name) == sname:
+                      c = component(sname, name, lib)
+                      if c and (c.get("purl") or c["name"]) not in keys:
+                          keys.add(c.get("purl") or c["name"])
+                          existing.append(c)
+                          added += 1
+          json.dump(bom, open(out_path, "w", encoding="utf-8"), indent=2)
+          print(f"mx libraries: {len(shipped)} shipped, {added} added", file=sys.stderr)
+          PY
 
       # ---- 4. Root component + first-party marking --------------------------
       - name: Finalize CycloneDX document
