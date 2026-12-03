@@ -1,0 +1,154 @@
+# Builds GraalVM Community the same way the official release ("deploy") jobs do
+# in oracle/graal's CI (ci.jsonnet -> vm/ci/ci_includes/vm.jsonnet ->
+# vm/ci/ci_common/common.jsonnet `build_base_graalvm_image`):
+#
+#   cd vm
+#   mx --env <VM_ENV> --sources=... --debuginfo-dists --base-jdk-info=<jdk> build --targets=GRAALVM
+#
+# with the per-platform env files used by the release jobs:
+#   linux-amd64   -> vm/mx.vm/ce
+#   linux-aarch64 -> vm/mx.vm/ce-aarch64
+#   darwin-aarch64-> vm/mx.vm/ce-darwin-aarch64
+# and the exact LabsJDK and mx versions pinned in common.json.
+#
+# Each platform uploads its archive as artifact "graalvm-<platform>".
+# "Release SBOM" runs automatically when this workflow succeeds.
+#
+# This is a separate, fork-owned file so syncing with oracle/graal never
+# conflicts with upstream's build-graalvm.yml.
+
+name: Build GraalVM (release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Comma-separated: linux-amd64, linux-aarch64, darwin-aarch64"
+        required: false
+        default: "linux-amd64"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-graalvm-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build platform matrix
+        id: plan
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'linux-amd64,linux-aarch64,darwin-aarch64' }}
+        run: |
+          # platform -> runner and release env file (see vm/ci/ci_common/common.jsonnet patch_env)
+          m=$(jq -cn --arg p "$PLATFORMS" '
+            {
+              "linux-amd64":    {"runner": "ubuntu-22.04",     "vm_env": "ce",                 "sbom_platform": "linux-x64"},
+              "linux-aarch64":  {"runner": "ubuntu-22.04-arm", "vm_env": "ce-aarch64",         "sbom_platform": "linux-aarch64"},
+              "darwin-aarch64": {"runner": "macos-15",         "vm_env": "ce-darwin-aarch64",  "sbom_platform": "macos-aarch64"}
+            } as $known
+            | [$p | split(",")[] | gsub("^\\s+|\\s+$"; "") | select(length > 0)]
+            | map(if $known[.] then {platform: .} + $known[.] else error("unsupported platform: \(.)") end)')
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+          echo "$m" | jq .
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      MX_PATH: ${{ github.workspace }}/mx
+      MX_GIT_CACHE: refcache
+      MX_PYTHON: python3
+      JAVA_HOME: ${{ github.workspace }}/labsjdk
+      VM_ENV: ${{ matrix.vm_env }}
+      LANG: en_US.UTF-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned versions from common.json
+        run: |
+          {
+            echo "MX_VERSION=$(jq -r '.mx_version' common.json)"
+            # Same JDK as the release jobs (graal_common.labsjdkLatest -> labsjdk-ce-latest)
+            echo "BASE_JDK_NAME=$(jq -r '.jdks["labsjdk-ce-latest"].name' common.json)"
+            echo "BASE_JDK_VERSION=$(jq -r '.jdks["labsjdk-ce-latest"].version' common.json)"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout graalvm/mx
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: graalvm/mx
+          ref: ${{ env.MX_VERSION }}
+          path: mx
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch LabsJDK (${{ env.BASE_JDK_VERSION }})
+        run: |
+          mkdir -p jdk-dl
+          "${MX_PATH}/mx" --java-home= fetch-jdk --jdk-id labsjdk-ce-latest --to jdk-dl --alias "${JAVA_HOME}"
+          "${JAVA_HOME}/bin/java" -version
+
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Show GraalVM configuration
+        working-directory: vm
+        run: |
+          MX=("${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${VM_ENV}"
+              "--sources=sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM"
+              --debuginfo-dists "--base-jdk-info=${BASE_JDK_NAME}:${BASE_JDK_VERSION}")
+          printf '%q ' "${MX[@]}" > ../mx-cmd.txt
+          "${MX[@]}" graalvm-show
+
+      - name: Build GraalVM (release configuration)
+        working-directory: vm
+        run: |
+          eval "MX=($(cat ../mx-cmd.txt))"
+          "${MX[@]}" build --targets=GRAALVM
+          home=$("${MX[@]}" --quiet --no-warning graalvm-home)
+          echo "GRAALVM_HOME=$home" >> "$GITHUB_ENV"
+
+      - name: Smoke test
+        run: |
+          "${GRAALVM_HOME}/bin/java" -version
+          "${GRAALVM_HOME}/bin/native-image" --version
+          sed -n 's/^\(GRAALVM_VERSION\|JAVA_RUNTIME_VERSION\)=/  &/p' "${GRAALVM_HOME}/release"
+
+      - name: Create archive
+        id: archive
+        run: |
+          name="graalvm-community-${{ matrix.platform }}.tar.gz"
+          tar -czhf "$name" -C "$(dirname "${GRAALVM_HOME}")" "$(basename "${GRAALVM_HOME}")"
+          ls -lh "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: graalvm-${{ matrix.sbom_platform }}
+          path: ${{ steps.archive.outputs.name }}
+          if-no-files-found: error
+          retention-days: 30
