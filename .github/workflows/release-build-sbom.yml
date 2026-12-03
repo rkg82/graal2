@@ -29,7 +29,7 @@
 #      it as a workflow artifact and optionally attaches it to a release
 #
 
-name: Release SBOM
+name: Build SBOM (Release)
 
 on:
   workflow_run:
