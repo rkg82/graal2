@@ -1,0 +1,546 @@
+# SBOM generation for GraalVM *release artifacts*
+# (the built JDK distribution archives), one SBOM per platform.
+#
+# Artifact sources:
+#   upstream        - official GraalVM Community builds from graalvm/graalvm-ce-builds
+#                     (e.g. tag jdk-25.0.1 -> graalvm-community-jdk-25.0.1_<platform>_bin.tar.gz)
+#   build-artifact  - the archives uploaded by "Build GraalVM (release)"
+#                     (build-graalvm-release.yml: one "graalvm-<platform>" artifact per
+#                     platform, built like the official release) or by build-graalvm.yml
+#                     ("graalvm", linux-x64)
+#
+# Triggers:
+#   - manual (Actions > Release SBOM > Run workflow)
+#   - automatically after every successful "Build GraalVM (release)" or
+#     "Build GraalVM" run in this repo (source=build-artifact, all of that run's
+#     graalvm* artifacts). workflow_run only fires for top-level runs, not when
+#     build-graalvm.yml is called from the spring/quarkus/micronaut tests.
+#
+# Per platform the job:
+#   1. downloads the archive and verifies its SHA-256
+#   2. scans the extracted distribution with Syft (JDK, GraalVM jars, embedded
+#      native-image SBOMs if any)
+#   3. reads the distribution's `release` file to find the exact graal source
+#      commit and suites, checks that commit out, and merges the third-party mx
+#      libraries that are reachable from shipped (non-test) distributions
+#      (self-contained: the mx parsing is inline, no extra script file needed)
+#   4. marks GraalVM's own modules as first-party (optionally drops them)
+#   5. scans the SBOM with Grype, attests it against the archive digest, uploads
+#      it as a workflow artifact and optionally attaches it to a release
+#
+
+name: Release SBOM
+
+on:
+  workflow_run:
+    workflows: ["Build GraalVM (release)", "Build GraalVM"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Where the release artifacts come from"
+        type: choice
+        options: [build-artifact, upstream]
+        default: build-artifact
+      release-tag:
+        description: "upstream: graalvm-ce-builds tag, e.g. jdk-25.0.1"
+        required: false
+        default: "jdk-25.0.2"
+      platforms:
+        description: "upstream: comma-separated platforms"
+        required: false
+        default: "linux-x64"
+      run-id:
+        description: "build-artifact: run ID of a build run (blank = latest successful release build, else Build GraalVM)"
+        required: false
+        default: ""
+      artifact-name:
+        description: "build-artifact: one artifact name (blank = every graalvm* artifact of the run)"
+        required: false
+        default: ""
+      exclude-first-party:
+        description: "Drop GraalVM's own modules, keep only third-party components"
+        type: boolean
+        default: false
+      fail-on-severity:
+        description: "Fail if vulnerabilities at or above this severity are found"
+        type: choice
+        options: [none, low, medium, high, critical]
+        default: none
+      attest:
+        description: "Sign the SBOM with a GitHub artifact attestation bound to the archive digest"
+        type: boolean
+        default: true
+      attach-to-release:
+        description: "Optional tag of a release in THIS repo to attach the SBOMs to (blank = don't)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-sbom-${{ github.event.workflow_run.id || format('{0}-{1}-{2}', inputs.source, inputs.release-tag, inputs.run-id) }}
+  cancel-in-progress: true
+
+jobs:
+  setup:
+    name: Plan
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read          # look up build runs and their artifacts
+    # After a build: only successful runs of this repo's own code
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      source: ${{ steps.plan.outputs.source }}
+      run-id: ${{ steps.plan.outputs.run-id }}
+      release-tag: ${{ steps.plan.outputs.release-tag }}
+      artifact-name: ${{ steps.plan.outputs.artifact-name }}
+      exclude-first-party: ${{ steps.plan.outputs.exclude-first-party }}
+      fail-on-severity: ${{ steps.plan.outputs.fail-on-severity }}
+      attest: ${{ steps.plan.outputs.attest }}
+      attach-to-release: ${{ steps.plan.outputs.attach-to-release }}
+    steps:
+      - name: Resolve settings and build platform matrix
+        id: plan
+        env:
+          # workflow_run has no inputs: fall back to "SBOM the build that just finished"
+          SOURCE: ${{ github.event_name == 'workflow_run' && 'build-artifact' || inputs.source }}
+          RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || inputs.run-id }}
+          PLATFORMS: ${{ inputs.platforms }}
+          TAG: ${{ inputs.release-tag }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          EXCLUDE_FIRST_PARTY: ${{ inputs.exclude-first-party || false }}
+          FAIL_ON: ${{ inputs.fail-on-severity || 'none' }}
+          ATTEST: ${{ github.event_name == 'workflow_run' || inputs.attest }}
+          ATTACH: ${{ inputs.attach-to-release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$SOURCE" = "build-artifact" ] && [ -z "$RUN_ID" ]; then
+            for wf in build-graalvm-release.yml build-graalvm.yml; do
+              RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$wf" \
+                         --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
+              [ -n "$RUN_ID" ] && { echo "Using latest successful $wf run: $RUN_ID"; break; }
+            done
+            [ -n "$RUN_ID" ] || { echo "::error::No successful build run found; run 'Build GraalVM (release)' first or set run-id"; exit 1; }
+          fi
+          {
+            echo "source=$SOURCE"
+            echo "run-id=$RUN_ID"
+            echo "release-tag=$TAG"
+            echo "artifact-name=$ARTIFACT_NAME"
+            echo "exclude-first-party=$EXCLUDE_FIRST_PARTY"
+            echo "fail-on-severity=$FAIL_ON"
+            echo "attest=$ATTEST"
+            echo "attach-to-release=$ATTACH"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$SOURCE" = "build-artifact" ]; then
+            # One matrix entry per GraalVM archive artifact of the build run:
+            #   "graalvm-<platform>" (build-graalvm-release.yml) or "graalvm" (build-graalvm.yml, linux-x64)
+            names=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
+                      --jq '[.artifacts[] | select(.expired | not) | .name]')
+            m=$(jq -c --arg want "$ARTIFACT_NAME" '
+                  map(select(if $want != "" then . == $want else test("^graalvm(-[a-z0-9]+-[a-z0-9]+)?$") end))
+                  | map({artifact: ., platform: (if . == "graalvm" then "linux-x64" else sub("^graalvm-"; "") end)})' <<<"$names")
+            [ "$(jq length <<<"$m")" -gt 0 ] || { echo "::error::No GraalVM archive artifacts in run $RUN_ID (found: $names)"; exit 1; }
+          else
+            [[ "$TAG" =~ ^jdk-[0-9][0-9.]*$ ]] || { echo "::error::release-tag must look like jdk-25.0.1"; exit 1; }
+            m=$(jq -cn --arg p "$PLATFORMS" '$p | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | map({platform: ., artifact: ""})')
+          fi
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+          jq . <<<"$m"
+
+  sbom:
+    name: SBOM (${{ matrix.platform }})
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write        # attach to release (only used if attach-to-release is set)
+      actions: read          # download artifacts from another run
+      id-token: write        # Sigstore OIDC for attestations
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      SOURCE: ${{ needs.setup.outputs.source }}
+      RUN_ID: ${{ needs.setup.outputs.run-id }}
+    steps:
+      # ---- 1. Get the release archive --------------------------------------
+      - name: Download upstream release archive
+        if: env.SOURCE == 'upstream'
+        env:
+          TAG: ${{ needs.setup.outputs.release-tag }}
+        run: |
+          ver="${TAG#jdk-}"
+          ext="tar.gz"; [[ "$PLATFORM" == windows-* ]] && ext="zip"
+          name="graalvm-community-jdk-${ver}_${PLATFORM}_bin.${ext}"
+          url="https://github.com/graalvm/graalvm-ce-builds/releases/download/${TAG}/${name}"
+          echo "Downloading $url"
+          curl -fsSL --retry 3 -o "$name" "$url"
+          if curl -fsSL --retry 3 -o "$name.sha256" "$url.sha256"; then
+            echo "$(tr -d '[:space:]' < "$name.sha256")  $name" | sha256sum -c -
+          else
+            echo "::warning::No published .sha256 for $name; skipping checksum verification"
+          fi
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+
+      - name: Download build artifact
+        if: env.SOURCE == 'build-artifact'
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+          path: build-artifact
+
+      - name: Locate build artifact archive
+        if: env.SOURCE == 'build-artifact'
+        run: |
+          f=$(find build-artifact -maxdepth 2 -type f \( -name '*.tgz' -o -name '*.tar.gz' -o -name '*.zip' \) | head -n1)
+          [ -n "$f" ] || { echo "::error::No archive found in artifact"; ls -R build-artifact; exit 1; }
+          name="graalvm-build-${RUN_ID}_${PLATFORM}.${f##*.}"
+          [[ "$f" == *.tar.gz ]] && name="graalvm-build-${RUN_ID}_${PLATFORM}.tar.gz"
+          mv "$f" "$name"
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+
+      - name: Extract archive and read release metadata
+        id: meta
+        run: |
+          mkdir dist
+          case "$ARCHIVE" in
+            *.zip) unzip -q "$ARCHIVE" -d dist ;;
+            *)     tar -xzf "$ARCHIVE" -C dist ;;
+          esac
+          rel=$(find dist -maxdepth 4 -type f -name release | head -n1)
+          [ -n "$rel" ] || { echo "::error::No 'release' file found in distribution"; exit 1; }
+          get() { tr -d '\r' < "$rel" | sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" | head -n1; }
+          graal_version=$(get GRAALVM_VERSION)
+          java_version=$(get JAVA_RUNTIME_VERSION)
+          source_line=$(get SOURCE)
+          # SOURCE looks like: ".:git:abc labsjdk-builder:... compiler:<sha> sdk:<sha> truffle:<sha> ..."
+          commit=$(tr ' ' '\n' <<<"$source_line" | sed -n 's/^sdk:\([0-9a-f]\{40\}\)$/\1/p' | head -n1)
+          suites=$(tr ' ' '\n' <<<"$source_line" | sed -n 's/^\([a-z][a-z0-9-]*\):[0-9a-f]\{40\}$/\1/p' \
+                   | grep -v '^labsjdk-builder$' | sort -u | paste -sd, -)
+          sha=$(sha256sum "$ARCHIVE" | cut -d' ' -f1)
+          base="${ARCHIVE%.tar.gz}"; base="${base%.zip}"; base="${base%.tgz}"
+          {
+            echo "graal-version=${graal_version:-unknown}"
+            echo "java-version=${java_version:-unknown}"
+            echo "commit=$commit"
+            echo "suites=$suites"
+            echo "archive-sha256=$sha"
+            echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
+          echo "GraalVM $graal_version / Java $java_version / commit ${commit:-?} / suites ${suites:-?}"
+
+      # ---- 2. Scan the distribution ----------------------------------------
+      - name: Syft scan of distribution
+        uses: anchore/sbom-action@v0.24.4
+        env:
+          SYFT_FILE_METADATA_SELECTION: none   # list packages, not every file
+        with:
+          path: dist
+          format: cyclonedx-json
+          output-file: syft.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # ---- 3. mx libraries from the exact source commit ---------------------
+      - name: Checkout graal sources at release commit
+        id: src
+        if: steps.meta.outputs.commit != ''
+        continue-on-error: true
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.SOURCE == 'upstream' && 'oracle/graal' || github.repository }}
+          ref: ${{ steps.meta.outputs.commit }}
+          path: graal-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Merge shipped mx libraries
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+          SUITES: ${{ steps.meta.outputs.suites }}
+          SRC_OK: ${{ steps.meta.outputs.commit != '' && steps.src.outcome == 'success' }}
+        run: |
+          if [ "$SRC_OK" != "true" ]; then
+            echo "::warning::Could not resolve the graal source commit; SBOM contains Syft results only"
+            cp syft.cdx.json "${BASE}.cdx.json"
+            exit 0
+          fi
+          # Third-party libraries declared in the mx suite files (*/mx.*/suite.py),
+          # limited to those reachable from shipped (non-test) distributions.
+          # suite.py files are parsed with ast.literal_eval, never executed.
+          python3 -I - graal-src "$SUITES" syft.cdx.json "${BASE}.cdx.json" <<'PY'
+          import ast, glob, json, os, sys
+
+          root, suites_arg, in_path, out_path = sys.argv[1:5]
+
+          LICENSES = {
+              "BSD-new": "BSD-3-Clause", "BSD-simplified": "BSD-2-Clause", "UPL": "UPL-1.0",
+              "GPLv2": "GPL-2.0-only", "GPLv2-CPE": "GPL-2.0-only WITH Classpath-exception-2.0",
+              "Apache-2.0": "Apache-2.0", "Apache-2.0-LLVM": "Apache-2.0 WITH LLVM-exception",
+              "MIT": "MIT", "ICU": "ICU", "EPL-1.0": "EPL-1.0", "EPL-2.0": "EPL-2.0", "MPL-2.0": "MPL-2.0",
+              "LGPLv21": "LGPL-2.1-only", "CDDL": "CDDL-1.0", "PSF-License": "PSF-2.0", "zlib": "Zlib",
+          }
+          HASH_ALGS = {"sha1": "SHA-1", "sha256": "SHA-256", "sha512": "SHA-512"}
+          TEST_MARKERS = ("TEST", "BENCH", "JMH", "TCK", "MICROBENCH", "_DACAPO", "RENAISSANCE")
+          NESTED = ("os", "arch", "os_arch")
+
+          # ---- read mx suite definitions (parsed, never executed) ----------------------
+          suites = {}
+          for path in sorted(glob.glob(os.path.join(root, "*", "mx.*", "suite.py"))):
+              for node in ast.parse(open(path, encoding="utf-8").read()).body:
+                  if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "suite":
+                      s = ast.literal_eval(node.value)
+                      suites[s.get("name", os.path.basename(os.path.dirname(path))[3:])] = s
+
+          libs, projects, dists, lib_suite = {}, {}, {}, {}
+          for sname, s in suites.items():
+              for k, v in s.get("libraries", {}).items():
+                  libs[k] = v
+                  lib_suite.setdefault(k, sname)
+              projects.update(s.get("projects", {}))
+              dists.update(s.get("distributions", {}))
+
+          short = lambda n: n.split(":")[-1] if isinstance(n, str) else None
+
+          def deps(e, keys):
+              out = []
+              if not isinstance(e, dict):
+                  return out
+              for k in keys:
+                  out += [short(d) for d in (e.get(k) or []) if isinstance(d, str)]
+              for nk in NESTED:
+                  for sub in (e.get(nk) or {}).values() if isinstance(e.get(nk), dict) else []:
+                      out += deps(sub, keys)
+                      if isinstance(sub, dict):
+                          for subsub in sub.values():
+                              out += deps(subsub, keys)
+              return out
+
+          def layout_deps(e):
+              out = []
+              def walk(v):
+                  if isinstance(v, str):
+                      for p in ("dependency:", "extracted-dependency:"):
+                          if v.startswith(p):
+                              out.append(short(v[len(p):].split("/")[0]))
+                  elif isinstance(v, dict):
+                      if "source_type" in v and "dependency" in v:
+                          out.append(short(v["dependency"]))
+                      for x in v.values():
+                          walk(x)
+                  elif isinstance(v, list):
+                      for x in v:
+                          walk(x)
+              if isinstance(e, dict):
+                  walk(e.get("layout", {}))
+                  for nk in NESTED:
+                      if isinstance(e.get(nk), dict):
+                          walk([s.get("layout") for s in e[nk].values() if isinstance(s, dict)])
+              return out
+
+          def is_test(name, e):
+              if isinstance(e, dict) and (e.get("testDistribution") or e.get("testProject")):
+                  return True
+              return any(m in name.upper() for m in TEST_MARKERS)
+
+          # ---- libraries reachable from shipped (non-test) distributions --------------
+          roots_suites = {s for s in suites_arg.split(",") if s} or set(suites)
+          stack = [n for sn, s in suites.items() if sn in roots_suites
+                   for n, e in s.get("distributions", {}).items() if not is_test(n, e)]
+          seen, shipped = set(), set()
+          while stack:
+              n = stack.pop()
+              if n is None or n in seen:
+                  continue
+              seen.add(n)
+              if n in dists and not is_test(n, dists[n]):
+                  stack += deps(dists[n], ("dependencies", "distDependencies", "shadedDependencies")) + layout_deps(dists[n])
+              elif n in projects and not is_test(n, projects[n]):
+                  p = projects[n]
+                  stack += deps(p, ("dependencies", "shadedDependencies") + (("buildDependencies",) if p.get("native") else ()))
+              elif n in libs:
+                  shipped.add(n)
+                  stack += deps(libs[n], ("dependencies",))
+
+          # ---- CycloneDX components ---------------------------------------------------
+          def component(sname, name, lib):
+              props = [{"name": "graal:mx:suite", "value": sname}, {"name": "graal:mx:library", "value": name}]
+              mvn = lib.get("maven")
+              if isinstance(mvn, dict) and "artifactId" in mvn:
+                  g, a, v = mvn.get("groupId", ""), mvn["artifactId"], str(mvn.get("version", ""))
+                  purl = f"pkg:maven/{g}/{a}" + (f"@{v}" if v else "") + (f"?classifier={mvn['classifier']}" if mvn.get("classifier") else "")
+                  c = {"type": "library", "group": g, "name": a, "purl": purl, "bom-ref": purl}
+                  if v:
+                      c["version"] = v
+              elif lib.get("urls"):
+                  c = {"type": "library", "name": name, "bom-ref": f"mx:{sname}:{name}"}
+                  if lib.get("version"):
+                      c["version"] = str(lib["version"])
+                  refs = []
+                  for u in lib["urls"]:
+                      u = u.replace("{version}", str(lib.get("version", "")))
+                      if "{" in u:   # placeholder such as {host}, resolved only at build time
+                          props.append({"name": "graal:mx:url-template", "value": u})
+                      else:
+                          refs.append({"type": "distribution", "url": u})
+                  if refs:
+                      c["externalReferences"] = refs
+              else:
+                  return None
+              lic = lib.get("license")
+              if lic:
+                  c["licenses"] = []
+                  for l in lic if isinstance(lic, list) else [lic]:
+                      spdx = LICENSES.get(l)
+                      c["licenses"].append({"expression": spdx} if spdx and " " in spdx
+                                           else {"license": {"id": spdx} if spdx else {"name": l}})
+              d = lib.get("digest", "")
+              if ":" in d and d.split(":", 1)[0] in HASH_ALGS:
+                  c["hashes"] = [{"alg": HASH_ALGS[d.split(":", 1)[0]], "content": d.split(":", 1)[1]}]
+              c["properties"] = props
+              return c
+
+          bom = json.load(open(in_path, encoding="utf-8"))
+          existing = bom.setdefault("components", [])
+          keys = {c.get("purl") or c.get("name") for c in existing}
+          added = 0
+          for sname, s in suites.items():
+              for name, lib in sorted(s.get("libraries", {}).items()):
+                  if name in shipped and isinstance(lib, dict) and lib_suite.get(name) == sname:
+                      c = component(sname, name, lib)
+                      if c and (c.get("purl") or c["name"]) not in keys:
+                          keys.add(c.get("purl") or c["name"])
+                          existing.append(c)
+                          added += 1
+          json.dump(bom, open(out_path, "w", encoding="utf-8"), indent=2)
+          print(f"mx libraries: {len(shipped)} shipped, {added} added", file=sys.stderr)
+          PY
+
+      # ---- 4. Root component + first-party marking --------------------------
+      - name: Finalize CycloneDX document
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+          GV: ${{ steps.meta.outputs.graal-version }}
+          JV: ${{ steps.meta.outputs.java-version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          SHA: ${{ steps.meta.outputs.archive-sha256 }}
+          DROP_FIRST_PARTY: ${{ needs.setup.outputs.exclude-first-party }}
+        run: |
+          jq --arg gv "$GV" --arg jv "$JV" --arg commit "$COMMIT" --arg sha "$SHA" \
+             --arg platform "$PLATFORM" --arg archive "$ARCHIVE" --arg drop "$DROP_FIRST_PARTY" '
+            def firstparty:
+              (((.properties // []) | any(.name == "graal:mx:suite")) | not)
+              and (((.version // "") == $gv) or ((.version // "") == "UNKNOWN"))
+              and ((.purl // "") | startswith("pkg:maven/"));
+            .metadata.component = {
+              "type": "application",
+              "bom-ref": "graalvm-community-jdk",
+              "supplier": {"name": "GraalVM Community"},
+              "name": "graalvm-community-jdk",
+              "version": $gv,
+              "hashes": [{"alg": "SHA-256", "content": $sha}],
+              "properties": [
+                {"name": "graal:platform", "value": $platform},
+                {"name": "graal:archive", "value": $archive},
+                {"name": "graal:java-runtime-version", "value": $jv},
+                {"name": "git:commit", "value": $commit}
+              ]
+            }
+            | .components = [
+                .components[]
+                | if firstparty then .properties = ((.properties // []) + [{"name":"graal:first-party","value":"true"}]) else . end
+                | select(($drop != "true") or ((.properties // []) | any(.name == "graal:first-party") | not))
+              ]
+          ' "${BASE}.cdx.json" > tmp.json && mv tmp.json "${BASE}.cdx.json"
+
+      - name: SPDX export (Syft, distribution scan only)
+        uses: anchore/sbom-action@v0.24.4
+        env:
+          SYFT_FILE_METADATA_SELECTION: none
+        with:
+          path: dist
+          format: spdx-json
+          output-file: ${{ steps.meta.outputs.base }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # ---- 5. Scan, attest, publish ----------------------------------------
+      - name: Scan SBOM with Grype
+        uses: anchore/scan-action@v7.4.3
+        with:
+          sbom: ${{ steps.meta.outputs.base }}.cdx.json
+          fail-build: ${{ needs.setup.outputs.fail-on-severity != 'none' }}
+          severity-cutoff: ${{ needs.setup.outputs.fail-on-severity != 'none' && needs.setup.outputs.fail-on-severity || 'critical' }}
+          output-format: table
+          output-file: grype-${{ steps.meta.outputs.base }}.txt
+
+      - name: Attest SBOM against release archive
+        if: needs.setup.outputs.attest == 'true'
+        uses: actions/attest-sbom@v4.1.0
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+          sbom-path: ${{ steps.meta.outputs.base }}.cdx.json
+
+      - name: Job summary
+        if: always()
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+        run: |
+          f="${BASE}.cdx.json"
+          [ -f "$f" ] || exit 0
+          {
+            echo "### ${PLATFORM}: GraalVM ${{ steps.meta.outputs.graal-version }}"
+            echo ""
+            echo "- Archive: \`${ARCHIVE}\` (sha256 \`${{ steps.meta.outputs.archive-sha256 }}\`)"
+            echo "- Source commit: \`${{ steps.meta.outputs.commit }}\` (suites: ${{ steps.meta.outputs.suites }})"
+            echo ""
+            echo "| Components | Count |"
+            echo "|---|---|"
+            echo "| Total | $(jq '.components | length' "$f") |"
+            echo "| Third-party from mx suites | $(jq '[.components[] | select(any(.properties[]?; .name == "graal:mx:suite"))] | length' "$f") |"
+            echo "| GraalVM first-party | $(jq '[.components[] | select(any(.properties[]?; .name == "graal:first-party"))] | length' "$f") |"
+            echo "| Other (JDK, Syft-detected) | $(jq '[.components[] | select(any(.properties[]?; .name == "graal:mx:suite" or .name == "graal:first-party") | not)] | length' "$f") |"
+            if [ -f "grype-${BASE}.txt" ]; then
+              echo ""
+              echo "<details><summary>Grype findings</summary>"
+              echo ""
+              echo '```'
+              head -n 200 "grype-${BASE}.txt"
+              echo '```'
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-sbom-${{ needs.setup.outputs.source == 'build-artifact' && format('build-{0}-', needs.setup.outputs.run-id) || format('{0}-', needs.setup.outputs.release-tag) }}${{ matrix.platform }}
+          path: |
+            ${{ steps.meta.outputs.base }}.cdx.json
+            ${{ steps.meta.outputs.base }}.spdx.json
+            grype-${{ steps.meta.outputs.base }}.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Attach SBOMs to release
+        if: needs.setup.outputs.attach-to-release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.setup.outputs.attach-to-release }}
+          BASE: ${{ steps.meta.outputs.base }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "${BASE}.cdx.json" "${BASE}.spdx.json"
