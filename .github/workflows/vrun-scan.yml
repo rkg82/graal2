@@ -1,0 +1,288 @@
+# .github/workflows/vuln-scan.yml
+#
+# Vulnerability scanning for the graal2 fork with Aqua Security Trivy.
+#
+#   source        Trivy filesystem scan of the repository (vulnerable dependencies,
+#                 committed secrets, IaC/workflow misconfigurations).
+#                 Runs on push to master, on pull requests, daily, and on demand.
+#   distribution  Trivy rootfs scan of every GraalVM archive built by
+#                 "Build GraalVM (release)" (artifacts graalvm-<platform>). This is
+#                 where most findings come from: third-party libraries declared in
+#                 mx suite.py files are not in a manifest Trivy can read, but the
+#                 JARs that ship inside the distribution are.
+#                 Runs automatically after each release build, or on demand with a run id.
+#
+# Results go to GitHub code scanning (Security > Code scanning) as SARIF, to the
+# job summary as counts, and to a 90-day artifact as JSON.
+#
+# Gate: set fail-on-severity (workflow_dispatch / workflow_call) to fail the run when
+# fixable vulnerabilities at or above that severity exist. Default "none" = report only.
+# The daily schedule always uses "none" so new CVEs show up as alerts, not red runs.
+#
+# Suppressions: add CVE ids (one per line, optional "# reason") to .trivyignore in the
+# repository root; Trivy reads it automatically.
+#
+# SECURITY NOTE: every third-party action is pinned to a full commit SHA.
+# In March 2026 (CVE-2026-33634) attackers force-pushed malicious code to almost all
+# aquasecurity/trivy-action version tags. Tag references are mutable; SHAs are not.
+#
+# This is a fork-owned file, so syncing with oracle/graal never conflicts with it.
+
+name: Vulnerability scan (Trivy)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *"          # 03:00 UTC daily (after Sync upstream at 02:30)
+  workflow_run:
+    workflows: ["Build GraalVM (release)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      build-run-id:
+        description: "Run id of a 'Build GraalVM (release)' run to scan its archives. Blank = source scan only."
+        required: false
+        default: ""
+      fail-on-severity:
+        description: "Fail when fixable vulnerabilities at/above this severity exist"
+        type: choice
+        options: [none, low, medium, high, critical]
+        default: none
+  workflow_call:
+    inputs:
+      build-run-id:
+        type: string
+        required: false
+        default: ""
+      fail-on-severity:
+        type: string
+        required: false
+        default: "none"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vuln-scan-${{ github.event_name }}-${{ github.event.workflow_run.id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FAIL_ON: ${{ inputs.fail-on-severity || 'none' }}
+  # Shared by the "Summary and gate" steps. Inputs: REPORT (Trivy JSON), TITLE, FAIL_ON.
+  SUMMARY_SCRIPT: |
+    set -euo pipefail
+    case "${FAIL_ON,,}" in
+      critical) min=4 ;; high) min=3 ;; medium) min=2 ;; low) min=1 ;; *) min=99 ;;
+    esac
+    jq -r --arg title "$TITLE" --arg failon "$FAIL_ON" '
+      def rank: {"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}[.] // 0;
+      ([.Results[]? | .Target as $t | .Vulnerabilities[]? | . + {Target: $t}]
+        | unique_by(.VulnerabilityID + "|" + .PkgName + "|" + .InstalledVersion + "|" + .Target)) as $v
+      | ([.Results[]?.Secrets[]?] | length) as $secrets
+      | ([.Results[]?.Misconfigurations[]? | select(.Status == "FAIL")] | length) as $misconf
+      | "### Trivy: \($title)\n",
+        "| Severity | Vulnerabilities | Fix available |",
+        "|---|---:|---:|",
+        (["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"][] as $s
+          | ($v | map(select(.Severity == $s))) as $x
+          | "| \($s) | \($x | length) | \($x | map(select((.FixedVersion // "") != "")) | length) |"),
+        "",
+        (if $secrets > 0 then "- Secrets found: **\($secrets)**" else empty end),
+        (if $misconf > 0 then "- Failed misconfiguration checks: **\($misconf)**" else empty end),
+        "- Gate: fail on fixable **\($failon)** and above\n",
+        ( $v | map(select(.Severity | rank >= 3)) | sort_by(-(.Severity | rank), .PkgName) ) as $top
+        | if ($top | length) > 0 then
+            "<details><summary>Critical and high (\($top | length))</summary>\n",
+            "| Severity | ID | Package | Installed | Fixed in | Found in |",
+            "|---|---|---|---|---|---|",
+            ($top[:50][] | "| \(.Severity) | [\(.VulnerabilityID)](\(.PrimaryURL // "")) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "-") | `\(.PkgPath // .Target)` |"),
+            (if ($top | length) > 50 then "\n(first 50 shown; full list in the JSON artifact)" else empty end),
+            "</details>"
+          else empty end
+    ' "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+
+    fixable=$(jq --argjson min "$min" '
+      def rank: {"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1}[.] // 0;
+      [.Results[]?.Vulnerabilities[]? | select((.Severity | rank) >= $min and (.FixedVersion // "") != "")
+        | .VulnerabilityID + "|" + .PkgName + "|" + .InstalledVersion] | unique | length' "$REPORT")
+    if [ "$min" -lt 99 ] && [ "$fixable" -gt 0 ]; then
+      echo "::error::$fixable fixable vulnerabilities at or above ${FAIL_ON^^} in $TITLE"
+      exit 1
+    fi
+    echo "Gate passed ($fixable fixable at/above ${FAIL_ON})."
+
+jobs:
+  # --------------------------------------------------------------------------
+  source:
+    name: Source scan
+    # Not for the post-build trigger: that one only scans the built archives.
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write     # upload SARIF to code scanning
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy filesystem scan (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          format: json
+          output: trivy-source.json
+          exit-code: "0"
+
+      - name: Convert to SARIF
+        run: trivy convert --format sarif --output trivy-source.sarif trivy-source.json
+
+      - name: Upload SARIF to code scanning
+        # Fork PRs get a read-only token and cannot upload.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-source.sarif
+          category: trivy-source
+
+      - name: Summary and gate
+        env:
+          REPORT: trivy-source.json
+          TITLE: Source (repository)
+          FAIL_ON: ${{ github.event_name == 'schedule' && 'none' || env.FAIL_ON }}
+        run: bash -c "$SUMMARY_SCRIPT"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-source
+          path: trivy-source.*
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  plan-distribution:
+    name: Find release archives
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled'
+        && github.event.workflow_run.conclusion != 'skipped')
+      || inputs.build-run-id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read              # list the build run's artifacts
+    outputs:
+      run-id: ${{ steps.plan.outputs.run-id }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      head-sha: ${{ steps.plan.outputs.head-sha }}
+      head-ref: ${{ steps.plan.outputs.head-ref }}
+    steps:
+      - name: List graalvm-* artifacts
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.build-run-id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::build-run-id must be numeric"; exit 1; }
+          run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
+          name=$(jq -r '.name' <<<"$run")
+          [ "$name" = "Build GraalVM (release)" ] || { echo "::error::Run $RUN_ID is '$name', not 'Build GraalVM (release)'"; exit 1; }
+          # A partly failed build still uploads the platforms that succeeded: scan those.
+          m=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                --jq '.artifacts[] | select(.expired == false) | .name' \
+              | grep -E '^graalvm-' | jq -Rsc 'split("\n") | map(select(length > 0)) | map({artifact: ., platform: ltrimstr("graalvm-")})')
+          {
+            echo "run-id=$RUN_ID"
+            echo "matrix=$m"
+            echo "head-sha=$(jq -r '.head_sha' <<<"$run")"
+            echo "head-ref=refs/heads/$(jq -r '.head_branch' <<<"$run")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Archives to scan: $m"
+
+  distribution:
+    name: Distribution scan (${{ matrix.platform }})
+    needs: plan-distribution
+    if: needs.plan-distribution.outputs.matrix != '[]' && needs.plan-distribution.outputs.matrix != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan-distribution.outputs.matrix) }}
+    permissions:
+      contents: read
+      actions: read              # download artifacts from the build run
+      security-events: write     # upload SARIF to code scanning
+    steps:
+      - name: Checkout (for .trivyignore and the summary script)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan-distribution.outputs.head-sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .trivyignore
+            .github
+          sparse-checkout-cone-mode: false
+
+      - name: Download ${{ matrix.artifact }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          run-id: ${{ needs.plan-distribution.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/dl
+
+      - name: Extract archive
+        id: dist
+        run: |
+          archive=$(find "$RUNNER_TEMP/dl" -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.tgz' \) | head -n1)
+          [ -n "$archive" ] || { echo "::error::No archive in ${{ matrix.artifact }}"; ls -R "$RUNNER_TEMP/dl"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dist"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/dist"
+          rel=$(find "$RUNNER_TEMP/dist" -maxdepth 4 -type f -name release | head -n1)
+          ver=$(sed -n 's/^GRAALVM_VERSION="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$rel" 2>/dev/null | head -n1)
+          echo "dir=$RUNNER_TEMP/dist" >> "$GITHUB_OUTPUT"
+          echo "version=${ver:-unknown}" >> "$GITHUB_OUTPUT"
+          du -sh "$RUNNER_TEMP/dist"
+
+      - name: Trivy rootfs scan (JSON)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: rootfs
+          scan-ref: ${{ steps.dist.outputs.dir }}
+          scanners: vuln
+          format: json
+          output: trivy-${{ matrix.platform }}.json
+          exit-code: "0"
+
+      - name: Convert to SARIF
+        run: trivy convert --format sarif --output "trivy-${{ matrix.platform }}.sarif" "trivy-${{ matrix.platform }}.json"
+
+      - name: Upload SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-${{ matrix.platform }}.sarif
+          category: trivy-dist-${{ matrix.platform }}
+          ref: ${{ needs.plan-distribution.outputs.head-ref }}
+          sha: ${{ needs.plan-distribution.outputs.head-sha }}
+
+      - name: Summary and gate
+        env:
+          REPORT: trivy-${{ matrix.platform }}.json
+          TITLE: GraalVM ${{ steps.dist.outputs.version }} (${{ matrix.platform }})
+        run: bash -c "$SUMMARY_SCRIPT"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-dist-${{ matrix.platform }}
+          path: trivy-${{ matrix.platform }}.*
+          if-no-files-found: warn
+          retention-days: 90
