@@ -1,0 +1,328 @@
+# .github/workflows/cbom.yml
+#
+# Cryptographic Bill of Materials (CBOM) for the GraalVM distributions built in
+# the *same workflow run*. Called as the last job of "Build GraalVM (release)":
+#
+#   jobs:
+#     build: ...                      # uploads graalvm-<platform> artifacts
+#     cbom:
+#       needs: build
+#       if: ${{ !cancelled() }}
+#       uses: ./.github/workflows/cbom.yml
+#       permissions: {contents: read, actions: read, id-token: write, attestations: write}
+#
+# Compared to "Release CBOM" (release-cbom.yml, workflow_run), running inside the
+# build means: the CBOM shows up in the build run itself, it works on every
+# branch (workflow_run only fires for workflow files on the default branch), and
+# a crypto policy gate failure marks the build red.
+#
+# Per platform that built successfully:
+#   1. runtime inventory with the distribution's own java (.github/scripts/cbom/JcaInventory.java):
+#      JCA/JCE providers + algorithms, TLS protocols/cipher suites/named groups,
+#      java.security policy, CA trust store
+#   2. optional source scan (PQCA CBOMkit) of the commit that was built
+#   3. merged into one CycloneDX 1.6 CBOM (.github/scripts/cbom/build_cbom.py),
+#      every asset classified weak / quantum-vulnerable / quantum-safe / ok
+#   4. attested against the archive digest, uploaded as artifact cbom-<platform>,
+#      optional policy gate
+#
+# Needs (fork-owned, no conflicts with oracle/graal):
+#   .github/scripts/cbom/JcaInventory.java
+#   .github/scripts/cbom/build_cbom.py
+#
+# All third-party actions are pinned to commit SHAs (tags are mutable; see CVE-2026-33634).
+
+name: CBOM (Release)
+
+on:
+  workflow_call:
+    inputs:
+      source-scan:
+        description: "Also scan the built sources with CBOMkit (slow: 30-120 min)"
+        type: boolean
+        default: true
+      source-suites:
+        description: "Source scan: comma-separated top-level suite directories"
+        type: string
+        default: "sdk,truffle,compiler,substratevm,vm,regex,tools"
+      fail-on:
+        description: "Fail if crypto in the GraalVM source code is at least this bad: none | weak | quantum-vulnerable"
+        type: string
+        default: "none"
+      require-pqc:
+        description: "Fail if the runtime offers no NIST post-quantum algorithms (ML-KEM / ML-DSA)"
+        type: boolean
+        default: false
+      attest:
+        description: "Sign each CBOM with an artifact attestation bound to the archive digest"
+        type: boolean
+        default: true
+    outputs:
+      platforms:
+        description: "JSON list of platforms a CBOM was produced for"
+        value: ${{ jobs.plan.outputs.platforms }}
+
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------------
+  plan:
+    name: CBOM plan
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read          # list this run's artifacts
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      primary-artifact: ${{ steps.plan.outputs.primary-artifact }}
+    steps:
+      - name: Find GraalVM archives built in this run
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAIL_ON: ${{ inputs.fail-on }}
+        run: |
+          case "$FAIL_ON" in none|weak|quantum-vulnerable) ;; *)
+            echo "::error::fail-on must be none, weak or quantum-vulnerable (got '$FAIL_ON')"; exit 1 ;;
+          esac
+          # v4+ artifacts are visible through the API as soon as they are uploaded,
+          # so only platforms whose build job succeeded are listed here.
+          names=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+                    --jq '[.artifacts[] | select(.expired | not) | .name]')
+          m=$(jq -c '
+                {"linux-x64": "ubuntu-latest", "linux-aarch64": "ubuntu-24.04-arm", "macos-aarch64": "macos-15"} as $r
+                | map(select(test("^graalvm-[a-z0-9]+-[a-z0-9]+$")))
+                | map({artifact: ., platform: sub("^graalvm-"; "")})
+                | map(if $r[.platform] then . + {runner: $r[.platform]} else empty end)' <<<"$names")
+          [ "$(jq length <<<"$m")" -gt 0 ] || { echo "::error::No graalvm-<platform> artifacts in this run (found: $names)"; exit 1; }
+          primary=$(jq -c '(map(select(.platform == "linux-x64")) + .)[0]' <<<"$m")
+          {
+            echo "matrix=$m"
+            echo "platforms=$(jq -c 'map(.platform)' <<<"$m")"
+            echo "primary-artifact=$(jq -r .artifact <<<"$primary")"
+          } >> "$GITHUB_OUTPUT"
+          jq . <<<"$m"
+
+  # --------------------------------------------------------------------------
+  source-cbom:
+    name: CBOM source scan (CBOMkit)
+    needs: plan
+    if: inputs.source-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Prepare sparse-checkout list
+        id: dirs
+        env:
+          SUITES: ${{ inputs.source-suites }}
+        run: |
+          {
+            echo "dirs<<EOF"
+            tr ',' '\n' <<<"$SUITES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$'
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the commit that was built
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: ${{ steps.dirs.outputs.dirs }}
+          sparse-checkout-cone-mode: true
+
+      # The built distribution supplies the jars CBOMkit needs to resolve types.
+      - name: Download built distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.primary-artifact }}
+          path: ${{ runner.temp }}/dl
+
+      - name: Extract distribution for type resolution
+        run: |
+          f=$(find "$RUNNER_TEMP/dl" -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.tgz' \) | head -n1)
+          [ -n "$f" ] || { echo "::error::No archive in artifact"; ls -R "$RUNNER_TEMP/dl"; exit 1; }
+          mkdir .graalvm-dist
+          tar -xzf "$f" -C .graalvm-dist
+          echo "Jars available to CBOMkit: $(find .graalvm-dist -name '*.jar' | wc -l)"
+          echo "Java sources to scan: $(git ls-files '*.java' | wc -l)"
+
+      - name: Scan sources (CBOMkit)
+        uses: cbomkit/cbomkit-action@34a3d960625ae7f7f1b59455eff93a96df090eb7 # v2.3.0
+        env:
+          CBOMKIT_OUTPUT_DIR: cbom-source
+          CBOMKIT_LANGUAGES: java, python
+          CBOMKIT_GENERATE_MODULE_CBOMS: "false"   # hundreds of mx projects: one consolidated CBOM
+          CBOMKIT_JAVA_REQUIRE_BUILD: "false"
+          CBOMKIT_JAVA_JAR_DIR: /github/workspace/.graalvm-dist/**/*.jar
+          # Skip tests, benchmarks, TCKs, examples and the extracted distribution
+          CBOMKIT_EXCLUDE: >-
+            ^\.graalvm-dist(/|$),
+            (?i)(^|/)src/test(/|$),
+            (?i)\.(test|tests|tck|jmh|benchmark|benchmarks|microbenchmarks|examples?)(/|\.|$),
+            (?i)(^|/)tests?(/|$),
+            (?i)test\.java$,
+            /package-info\.java$,
+            /module-info\.java$,
+            (^|/)mxbuild(/|$)
+          JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=80
+
+      - name: Collect source CBOM
+        run: |
+          f=cbom-source/cbom.json
+          [ -f "$f" ] || { echo "::warning::CBOMkit produced no consolidated CBOM"; exit 0; }
+          mv "$f" source.cbom.json
+          n=$(jq '[.components[]? | select(.type == "cryptographic-asset")] | length' source.cbom.json)
+          {
+            echo "### Source CBOM (CBOMkit)"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Suites: ${{ inputs.source-suites }}"
+            echo "- Crypto assets found in source: **$n**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source CBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-source
+          path: source.cbom.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  # --------------------------------------------------------------------------
+  cbom:
+    name: CBOM (${{ matrix.platform }})
+    needs: [plan, source-cbom]
+    # Run even when the optional source scan was skipped or failed
+    if: always() && needs.plan.result == 'success'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      id-token: write        # Sigstore OIDC for attestations
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout CBOM scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/cbom
+          sparse-checkout-cone-mode: false
+
+      # ---- 1. The archive built earlier in this run ----------------------------
+      - name: Download built distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: build-artifact
+
+      - name: Extract archive and read release metadata
+        id: meta
+        run: |
+          f=$(find build-artifact -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.tgz' \) | head -n1)
+          [ -n "$f" ] || { echo "::error::No archive in artifact"; ls -R build-artifact; exit 1; }
+          ARCHIVE="graalvm-build-${GITHUB_RUN_ID}_${PLATFORM}.tar.gz"
+          mv "$f" "$ARCHIVE"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          mkdir dist
+          tar -xzf "$ARCHIVE" -C dist
+          rel=$(find dist -maxdepth 4 -type f -name release | head -n1)
+          [ -n "$rel" ] || { echo "::error::No 'release' file in distribution"; exit 1; }
+          get() { tr -d '\r' < "$rel" | sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" | head -n1; }
+          sha=$( (sha256sum "$ARCHIVE" 2>/dev/null || shasum -a 256 "$ARCHIVE") | cut -d' ' -f1)
+          {
+            echo "home=$(cd "$(dirname "$rel")" && pwd)"
+            echo "graal-version=$(get GRAALVM_VERSION)"
+            echo "archive-sha256=$sha"
+            echo "base=${ARCHIVE%.tar.gz}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ---- 2. Runtime inventory with the distribution's own java ---------------
+      - name: Inventory JCA providers, TLS, policy and trust store
+        env:
+          GRAALVM_HOME: ${{ steps.meta.outputs.home }}
+        run: |
+          unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS
+          "$GRAALVM_HOME/bin/java" -version
+          "$GRAALVM_HOME/bin/java" .github/scripts/cbom/JcaInventory.java > inventory.json
+          jq '{java: .javaVersion, providers: (.providers | length), certificates: (.trustStore.certificates | length)}' inventory.json
+
+      # ---- 3. Merge with source findings ----------------------------------------
+      - name: Download source CBOM
+        if: needs.source-cbom.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cbom-source
+          path: source
+
+      - name: Build CBOM
+        id: cbom
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+        run: |
+          src=()
+          [ -f source/source.cbom.json ] && src=(--source-cbom source/source.cbom.json)
+          python3 -I .github/scripts/cbom/build_cbom.py \
+            --inventory inventory.json "${src[@]}" \
+            --output "${BASE}.cbom.json" \
+            --version "${{ steps.meta.outputs.graal-version }}" \
+            --platform "$PLATFORM" \
+            --archive "$ARCHIVE" \
+            --archive-sha256 "${{ steps.meta.outputs.archive-sha256 }}" \
+            --commit "$GITHUB_SHA" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+          cp inventory.json "${BASE}.jca-inventory.json"
+
+      # ---- 4. Sign and publish ----------------------------------------------------
+      - name: Attest CBOM against the archive
+        if: inputs.attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+          sbom-path: ${{ steps.meta.outputs.base }}.cbom.json
+
+      - name: Upload CBOM artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-${{ matrix.platform }}
+          path: |
+            ${{ steps.meta.outputs.base }}.cbom.json
+            ${{ steps.meta.outputs.base }}.jca-inventory.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      # ---- 5. Policy gate ---------------------------------------------------------
+      - name: Crypto policy gate
+        env:
+          FAIL_ON: ${{ inputs.fail-on }}
+          REQUIRE_PQC: ${{ inputs.require-pqc }}
+          SRC_WEAK: ${{ steps.cbom.outputs.source-weak }}
+          SRC_QV: ${{ steps.cbom.outputs.source-quantum-vulnerable }}
+          PQC: ${{ steps.cbom.outputs.pqc-available }}
+        run: |
+          rc=0
+          if [ "$FAIL_ON" != "none" ] && [ "${SRC_WEAK:-0}" -gt 0 ]; then
+            echo "::error::GraalVM source code uses ${SRC_WEAK} weak crypto assets (see job summary)"; rc=1
+          fi
+          if [ "$FAIL_ON" = "quantum-vulnerable" ] && [ "${SRC_QV:-0}" -gt 0 ]; then
+            echo "::error::GraalVM source code uses ${SRC_QV} quantum-vulnerable crypto assets (see job summary)"; rc=1
+          fi
+          if [ "$REQUIRE_PQC" = "true" ] && [ "$PQC" != "true" ]; then
+            echo "::error::The distribution offers no NIST post-quantum algorithms (ML-KEM / ML-DSA)"; rc=1
+          fi
+          exit $rc
