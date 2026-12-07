@@ -1,62 +1,66 @@
 # .github/workflows/cbom.yml
 #
-# Cryptographic Bill of Materials (CBOM) for the GraalVM distributions built in
-# the *same workflow run*. Called as the last job of "Build GraalVM (release)":
+# Cryptographic Bill of Materials (CBOM) for the GraalVM distributions built by
+# "Build GraalVM (release)". Starts automatically when that workflow completes
+# (workflow_run), or on demand for any earlier build run.
 #
-#   jobs:
-#     build: ...                      # uploads graalvm-<platform> artifacts
-#     cbom:
-#       needs: build
-#       if: ${{ !cancelled() }}
-#       uses: ./.github/workflows/cbom.yml
-#       permissions: {contents: read, actions: read, id-token: write, attestations: write}
+#   Sync upstream -> Build GraalVM (release) --workflow_run--> CBOM
+#                                            \-workflow_run--> Release SBOM, Vulnerability scan
 #
-# Compared to "Release CBOM" (release-cbom.yml, workflow_run), running inside the
-# build means: the CBOM shows up in the build run itself, it works on every
-# branch (workflow_run only fires for workflow files on the default branch), and
-# a crypto policy gate failure marks the build red.
-#
-# Per platform that built successfully:
+# For every platform archive the build uploaded (artifacts graalvm-<platform>):
 #   1. runtime inventory with the distribution's own java (.github/scripts/cbom/JcaInventory.java):
 #      JCA/JCE providers + algorithms, TLS protocols/cipher suites/named groups,
 #      java.security policy, CA trust store
-#   2. optional source scan (PQCA CBOMkit / sonar-cryptography) of the commit that was built
-#   3. optional artifact scan (PQCA CBOMkit-theia v1.1.2, built from source) of the
-#      extracted distribution: certificate files, problematic CAs, and which
-#      source-code findings the distribution's java.security disables
-#   4. merged into one CycloneDX 1.6 CBOM (.github/scripts/cbom/build_cbom.py),
-#      every asset classified weak / quantum-vulnerable / quantum-safe / ok and
+#   2. source scan (PQCA CBOMkit / sonar-cryptography) of the exact commit that was built
+#   3. artifact scan (PQCA CBOMkit-theia v1.1.2, built from source) of the extracted
+#      distribution: certificate files, problematic CAs, and which source-code
+#      findings the distribution's java.security disables
+#   4. everything merged into one CycloneDX 1.6 CBOM (.github/scripts/cbom/build_cbom.py),
+#      each asset classified weak / quantum-vulnerable / quantum-safe / ok and
 #      tagged with its origin (runtime, truststore, source, artifact-scan)
 #   5. attested against the archive digest, uploaded as artifact cbom-<platform>,
 #      optional policy gate
+#
+# A partly failed build still uploads the platforms that succeeded: those get a CBOM.
 #
 # Needs (fork-owned, no conflicts with oracle/graal):
 #   .github/scripts/cbom/JcaInventory.java
 #   .github/scripts/cbom/build_cbom.py
 #
+# workflow_run only fires for workflow files on the default branch, and only for
+# top-level runs of "Build GraalVM (release)" in this repository.
+#
 # All third-party actions are pinned to commit SHAs (tags are mutable; see CVE-2026-33634).
 
-name: CBOM
+name: CBOM2
 
 on:
-  workflow_call:
+  workflow_run:
+    workflows: ["Build GraalVM (release)"]
+    types: [completed]
+  workflow_dispatch:
     inputs:
+      build-run-id:
+        description: "Run id of a 'Build GraalVM (release)' run (blank = latest successful one)"
+        required: false
+        default: ""
       source-scan:
-        description: "Also scan the built sources with CBOMkit (slow: 30-120 min)"
+        description: "Scan the built sources with CBOMkit (slow: 30-120 min)"
         type: boolean
         default: true
       source-suites:
         description: "Source scan: comma-separated top-level suite directories"
-        type: string
+        required: false
         default: "sdk,truffle,compiler,substratevm,vm,regex,tools"
       artifact-scan:
-        description: "Scan each extracted distribution with CBOMkit-theia (certificates, java.security, problematic CAs)"
+        description: "Scan each extracted distribution with CBOMkit-theia"
         type: boolean
         default: true
       fail-on:
-        description: "Fail if crypto in the GraalVM source code is at least this bad: none | weak | quantum-vulnerable"
-        type: string
-        default: "none"
+        description: "Fail if crypto in the GraalVM source code is at least this bad"
+        type: choice
+        options: [none, weak, quantum-vulnerable]
+        default: none
       require-pqc:
         description: "Fail if the runtime offers no NIST post-quantum algorithms (ML-KEM / ML-DSA)"
         type: boolean
@@ -65,68 +69,104 @@ on:
         description: "Sign each CBOM with an artifact attestation bound to the archive digest"
         type: boolean
         default: true
-    outputs:
-      platforms:
-        description: "JSON list of platforms a CBOM was produced for"
-        value: ${{ jobs.plan.outputs.platforms }}
 
 permissions:
   contents: read
 
+concurrency:
+  group: cbom-${{ github.event.workflow_run.id || inputs.build-run-id || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # --------------------------------------------------------------------------
   plan:
-    name: CBOM plan
+    name: Find release archives
+    # After a build: every non-cancelled run of this repository's own code
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion != 'cancelled' &&
+       github.event.workflow_run.conclusion != 'skipped' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
-      actions: read          # list this run's artifacts
+      actions: read          # look up the build run and its artifacts
     outputs:
+      run-id: ${{ steps.plan.outputs.run-id }}
+      head-sha: ${{ steps.plan.outputs.head-sha }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      platforms: ${{ steps.plan.outputs.platforms }}
       primary-artifact: ${{ steps.plan.outputs.primary-artifact }}
+      source-scan: ${{ steps.plan.outputs.source-scan }}
+      source-suites: ${{ steps.plan.outputs.source-suites }}
+      artifact-scan: ${{ steps.plan.outputs.artifact-scan }}
+      fail-on: ${{ steps.plan.outputs.fail-on }}
+      require-pqc: ${{ steps.plan.outputs.require-pqc }}
+      attest: ${{ steps.plan.outputs.attest }}
     steps:
-      - name: Find GraalVM archives built in this run
+      - name: Resolve settings and list graalvm-* artifacts
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          FAIL_ON: ${{ inputs.fail-on }}
+          # workflow_run has no inputs: use the defaults
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.build-run-id }}
+          SOURCE_SCAN: ${{ github.event_name == 'workflow_run' || inputs.source-scan }}
+          SOURCE_SUITES: ${{ inputs.source-suites || 'sdk,truffle,compiler,substratevm,vm,regex,tools' }}
+          ARTIFACT_SCAN: ${{ github.event_name == 'workflow_run' || inputs.artifact-scan }}
+          FAIL_ON: ${{ inputs.fail-on || 'none' }}
+          REQUIRE_PQC: ${{ inputs.require-pqc || false }}
+          ATTEST: ${{ github.event_name == 'workflow_run' || inputs.attest }}
         run: |
-          case "$FAIL_ON" in none|weak|quantum-vulnerable) ;; *)
-            echo "::error::fail-on must be none, weak or quantum-vulnerable (got '$FAIL_ON')"; exit 1 ;;
-          esac
-          # v4+ artifacts are visible through the API as soon as they are uploaded,
-          # so only platforms whose build job succeeded are listed here.
-          names=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
-                    --jq '[.artifacts[] | select(.expired | not) | .name]')
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-graalvm-release.yml \
+                       --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$RUN_ID" ] || { echo "::error::No successful 'Build GraalVM (release)' run found; set build-run-id"; exit 1; }
+            echo "Using latest successful build run: $RUN_ID"
+          fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::build-run-id must be numeric"; exit 1; }
+          run=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}")
+          name=$(jq -r '.name' <<<"$run")
+          [ "$name" = "Build GraalVM (release)" ] || { echo "::error::Run $RUN_ID is '$name', not 'Build GraalVM (release)'"; exit 1; }
+
+          # One matrix entry per platform archive; the inventory runs the distribution's
+          # own java, so each platform needs a matching runner.
+          names=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+                    --jq '.artifacts[] | select(.expired | not) | .name' | jq -Rsc 'split("\n") | map(select(length > 0))')
           m=$(jq -c '
                 {"linux-x64": "ubuntu-latest", "linux-aarch64": "ubuntu-24.04-arm", "macos-aarch64": "macos-15"} as $r
                 | map(select(test("^graalvm-[a-z0-9]+-[a-z0-9]+$")))
                 | map({artifact: ., platform: sub("^graalvm-"; "")})
                 | map(if $r[.platform] then . + {runner: $r[.platform]} else empty end)' <<<"$names")
-          [ "$(jq length <<<"$m")" -gt 0 ] || { echo "::error::No graalvm-<platform> artifacts in this run (found: $names)"; exit 1; }
+          [ "$(jq length <<<"$m")" -gt 0 ] || { echo "::error::No graalvm-<platform> archives in run $RUN_ID (found: $names)"; exit 1; }
           primary=$(jq -c '(map(select(.platform == "linux-x64")) + .)[0]' <<<"$m")
           {
+            echo "run-id=$RUN_ID"
+            echo "head-sha=$(jq -r '.head_sha' <<<"$run")"
             echo "matrix=$m"
-            echo "platforms=$(jq -c 'map(.platform)' <<<"$m")"
             echo "primary-artifact=$(jq -r .artifact <<<"$primary")"
+            echo "source-scan=$SOURCE_SCAN"
+            echo "source-suites=$SOURCE_SUITES"
+            echo "artifact-scan=$ARTIFACT_SCAN"
+            echo "fail-on=$FAIL_ON"
+            echo "require-pqc=$REQUIRE_PQC"
+            echo "attest=$ATTEST"
           } >> "$GITHUB_OUTPUT"
+          echo "Build run $RUN_ID ($(jq -r '.conclusion' <<<"$run")), commit $(jq -r '.head_sha' <<<"$run")"
           jq . <<<"$m"
 
   # --------------------------------------------------------------------------
   source-cbom:
-    name: CBOM source scan (CBOMkit)
+    name: Source scan (CBOMkit)
     needs: plan
-    if: inputs.source-scan
+    if: needs.plan.outputs.source-scan == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     permissions:
       contents: read
-      actions: read
+      actions: read          # download artifacts from the build run
     steps:
       - name: Prepare sparse-checkout list
         id: dirs
         env:
-          SUITES: ${{ inputs.source-suites }}
+          SUITES: ${{ needs.plan.outputs.source-suites }}
         run: |
           {
             echo "dirs<<EOF"
@@ -137,7 +177,7 @@ jobs:
       - name: Checkout the commit that was built
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.plan.outputs.head-sha }}
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout: ${{ steps.dirs.outputs.dirs }}
@@ -148,6 +188,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.plan.outputs.primary-artifact }}
+          run-id: ${{ needs.plan.outputs.run-id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/dl
 
       - name: Extract distribution for type resolution
@@ -180,6 +222,9 @@ jobs:
           JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=80
 
       - name: Collect source CBOM
+        env:
+          COMMIT: ${{ needs.plan.outputs.head-sha }}
+          SUITES: ${{ needs.plan.outputs.source-suites }}
         run: |
           f=cbom-source/cbom.json
           [ -f "$f" ] || { echo "::warning::CBOMkit produced no consolidated CBOM"; exit 0; }
@@ -188,8 +233,8 @@ jobs:
           {
             echo "### Source CBOM (CBOMkit)"
             echo ""
-            echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Suites: ${{ inputs.source-suites }}"
+            echo "- Commit: \`${COMMIT}\`"
+            echo "- Suites: ${SUITES}"
             echo "- Crypto assets found in source: **$n**"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -211,7 +256,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read
+      actions: read          # download artifacts from the build run
       id-token: write        # Sigstore OIDC for attestations
       attestations: write
     strategy:
@@ -220,20 +265,25 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       PLATFORM: ${{ matrix.platform }}
+      RUN_ID: ${{ needs.plan.outputs.run-id }}
+      COMMIT: ${{ needs.plan.outputs.head-sha }}
     steps:
+      # Scripts come from this workflow's branch (the default branch after a build),
+      # never from the build's commit.
       - name: Checkout CBOM scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/cbom
           sparse-checkout-cone-mode: false
 
-      # ---- 1. The archive built earlier in this run ----------------------------
-      - name: Download built distribution
+      # ---- 1. The archive from the build run -----------------------------------
+      - name: Download ${{ matrix.artifact }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.artifact }}
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
           path: build-artifact
 
       - name: Extract archive and read release metadata
@@ -241,7 +291,7 @@ jobs:
         run: |
           f=$(find build-artifact -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.tgz' \) | head -n1)
           [ -n "$f" ] || { echo "::error::No archive in artifact"; ls -R build-artifact; exit 1; }
-          ARCHIVE="graalvm-build-${GITHUB_RUN_ID}_${PLATFORM}.tar.gz"
+          ARCHIVE="graalvm-build-${RUN_ID}_${PLATFORM}.tar.gz"
           mv "$f" "$ARCHIVE"
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
           mkdir dist
@@ -267,7 +317,7 @@ jobs:
           "$GRAALVM_HOME/bin/java" .github/scripts/cbom/JcaInventory.java > inventory.json
           jq '{java: .javaVersion, providers: (.providers | length), certificates: (.trustStore.certificates | length)}' inventory.json
 
-      # ---- 3. Merge with source findings ----------------------------------------
+      # ---- 3. Source findings from the source-cbom job --------------------------
       - name: Download source CBOM
         if: needs.source-cbom.result == 'success'
         continue-on-error: true
@@ -279,7 +329,7 @@ jobs:
       # ---- 4. Artifact scan of the extracted distribution (CBOMkit-theia) -------
       # No prebuilt binaries are published, so build the pinned release from source.
       - name: Checkout CBOMkit-theia
-        if: inputs.artifact-scan
+        if: needs.plan.outputs.artifact-scan == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cbomkit/cbomkit-theia
@@ -288,7 +338,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        if: inputs.artifact-scan
+        if: needs.plan.outputs.artifact-scan == 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: .cbomkit-theia/go.mod
@@ -300,7 +350,7 @@ jobs:
       # problematicca - certificates issued by distrusted / compromised CAs
       - name: Scan distribution (CBOMkit-theia)
         id: theia
-        if: inputs.artifact-scan
+        if: needs.plan.outputs.artifact-scan == 'true'
         continue-on-error: true
         run: |
           (cd .cbomkit-theia && go build -trimpath -o "$RUNNER_TEMP/cbomkit-theia" .)
@@ -316,6 +366,7 @@ jobs:
         id: cbom
         env:
           BASE: ${{ steps.meta.outputs.base }}
+          ARTIFACT_SCAN: ${{ needs.plan.outputs.artifact-scan }}
           THEIA_OK: ${{ steps.theia.outcome == 'success' }}
         run: |
           src=() art=()
@@ -323,7 +374,7 @@ jobs:
           if [ "$THEIA_OK" = "true" ] && [ -s artifact.cbom.json ]; then
             art=(--artifact-cbom artifact.cbom.json)
             cp artifact.cbom.json "${BASE}.theia.cbom.json"
-          elif [ "${{ inputs.artifact-scan }}" = "true" ]; then
+          elif [ "$ARTIFACT_SCAN" = "true" ]; then
             echo "::warning::CBOMkit-theia scan failed; CBOM contains runtime and source findings only"
           fi
           python3 -I .github/scripts/cbom/build_cbom.py \
@@ -333,14 +384,14 @@ jobs:
             --platform "$PLATFORM" \
             --archive "$ARCHIVE" \
             --archive-sha256 "${{ steps.meta.outputs.archive-sha256 }}" \
-            --commit "$GITHUB_SHA" \
+            --commit "$COMMIT" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --github-output "$GITHUB_OUTPUT"
           cp inventory.json "${BASE}.jca-inventory.json"
 
       # ---- 6. Sign and publish ----------------------------------------------------
       - name: Attest CBOM against the archive
-        if: inputs.attest
+        if: needs.plan.outputs.attest == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ env.ARCHIVE }}
@@ -350,7 +401,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cbom-${{ matrix.platform }}
+          name: cbom-build-${{ env.RUN_ID }}-${{ matrix.platform }}
           path: |
             ${{ steps.meta.outputs.base }}.cbom.json
             ${{ steps.meta.outputs.base }}.jca-inventory.json
@@ -361,8 +412,8 @@ jobs:
       # ---- 7. Policy gate ---------------------------------------------------------
       - name: Crypto policy gate
         env:
-          FAIL_ON: ${{ inputs.fail-on }}
-          REQUIRE_PQC: ${{ inputs.require-pqc }}
+          FAIL_ON: ${{ needs.plan.outputs.fail-on }}
+          REQUIRE_PQC: ${{ needs.plan.outputs.require-pqc }}
           SRC_WEAK: ${{ steps.cbom.outputs.source-weak }}
           SRC_QV: ${{ steps.cbom.outputs.source-quantum-vulnerable }}
           PQC: ${{ steps.cbom.outputs.pqc-available }}
