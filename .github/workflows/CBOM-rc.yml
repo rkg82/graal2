@@ -1,0 +1,275 @@
+# .github/workflows/cbom.yml
+#
+# Cryptographic Bill of Materials (CBOM) generated from source code on GitHub Actions.
+#
+#   Job 1  cbomkit  - PQCA CBOMkit (Sonar Cryptography engine): deep source analysis of
+#                     crypto API calls. Java (JCA, BouncyCastle), Python (pyca/cryptography),
+#                     Go (crypto stdlib).
+#   Job 2  cdxgen   - CycloneDX cdxgen `cbom` mode: crypto libraries, algorithms, certificates
+#                     and keys found in the repo (Java, Python, .NET, JS, ...).
+#   Job 3  report   - Merge results, flag quantum-vulnerable / weak crypto, optional gate,
+#                     sign with a GitHub artifact attestation, attach to releases.
+#
+# Output: CycloneDX 1.6/1.7 JSON with `cryptographic-asset` components
+#   cbom-cbomkit  -> cbom.json (+ per-module CBOMs)
+#   cbom-cdxgen   -> cbom-cdxgen.json
+#   cbom-bundle   -> everything above + cbom-findings.json (classified, de-duplicated)
+#
+# SECURITY: all actions are pinned to full commit SHAs (tags are mutable - see the
+# March 2026 trivy-action tag hijack, CVE-2026-33634). Update via Dependabot.
+# Pins last verified against upstream tags: 2026-12-08.
+
+name: CBOM (Code All)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      fail-on-quantum-vulnerable:
+        description: "Fail the run if quantum-vulnerable or weak crypto is found"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cbom-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CDXGEN_VERSION: "13.9.0"
+  FAIL_ON_QV: ${{ inputs.fail-on-quantum-vulnerable || false }}
+
+jobs:
+  # ------------------------------------------------------------------------
+  cbomkit:
+    name: CBOMkit (source analysis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Java accuracy depends on resolved dependencies, so build first if this is a Java repo.
+      - name: Set up Java (if Java project)
+        if: hashFiles('**/pom.xml', '**/build.gradle', '**/build.gradle.kts') != ''
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Java project (if present)
+        if: hashFiles('**/pom.xml', '**/build.gradle', '**/build.gradle.kts') != ''
+        continue-on-error: true
+        run: |
+          if [ -f pom.xml ]; then
+            mvn -B -q clean package -DskipTests
+          elif [ -x gradlew ]; then
+            ./gradlew --no-daemon assemble -x test
+          elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+            gradle --no-daemon assemble -x test
+          fi
+
+      - name: Generate CBOM (CBOMkit)
+        id: cbom
+        uses: cbomkit/cbomkit-action@34a3d960625ae7f7f1b59455eff93a96df090eb7 # v2.3.0
+        env:
+          CBOMKIT_OUTPUT_DIR: cbom
+          CBOMKIT_LANGUAGES: java, python, go
+          CBOMKIT_GENERATE_MODULE_CBOMS: "true"
+          CBOMKIT_WRITE_EMTPY_CBOMS: "true"   # (sic) variable name as defined by the action
+          # Don't hard-fail if the Java build above failed; scan with lower precision instead.
+          CBOMKIT_JAVA_REQUIRE_BUILD: "false"
+          # Skip test code, so test vectors and fixtures don't show up as production crypto.
+          CBOMKIT_EXCLUDE: >-
+            (?i)(^|/)src/test(/|$),
+            (?i)(^|/)tests?(/|$),
+            (?i)_test\.(py|go)$,
+            (?i)(^|/)test_[^/]*\.py$
+
+      - name: Upload CBOMkit results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-cbomkit
+          path: ${{ steps.cbom.outputs.pattern }}
+          if-no-files-found: warn
+          retention-days: 90
+
+  # ------------------------------------------------------------------------
+  cdxgen:
+    name: cdxgen (crypto libraries, certs, keys)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Install cdxgen
+        run: npm install -g "@cdxgen/cdxgen@${CDXGEN_VERSION}"
+
+      # `cbom` = cdxgen --include-crypto --evidence --deep --spec-version 1.7
+      - name: Generate CBOM (cdxgen)
+        run: |
+          mkdir -p cbom
+          cbom -o cbom/cbom-cdxgen.json .
+          echo "Components: $(jq '.components | length' cbom/cbom-cdxgen.json)"
+          echo "Crypto assets: $(jq '[.components[]? | select(.type=="cryptographic-asset")] | length' cbom/cbom-cdxgen.json)"
+
+      - name: Upload cdxgen results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-cdxgen
+          path: cbom/cbom-cdxgen.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  # ------------------------------------------------------------------------
+  report:
+    name: Report, gate, sign
+    runs-on: ubuntu-latest
+    needs: [cbomkit, cdxgen]
+    # Report whatever was produced, but not when both scanners failed or the run was cancelled.
+    if: >-
+      !cancelled() &&
+      (needs.cbomkit.result == 'success' || needs.cdxgen.result == 'success')
+    permissions:
+      contents: write        # release assets
+      id-token: write        # Sigstore OIDC
+      attestations: write    # store attestations
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download CBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cbom-*
+          path: cbom
+          merge-multiple: true
+
+      - name: Analyse crypto findings
+        id: analyse
+        shell: python
+        run: |
+          import glob, json, os, re
+
+          # Classic public-key crypto broken by Shor's algorithm + legacy/weak primitives.
+          QUANTUM_VULN = re.compile(r"\b(RSA|DSA|ECDSA|ECDH|ECDHE|EdDSA|Ed25519|Ed448|X25519|X448|DH|DHE|ECC|secp\d+\w*|P-?(192|224|256|384|521)|brainpool\w*)\b", re.I)
+          WEAK = re.compile(r"\b(MD2|MD4|MD5|SHA-?1|SHA1|DES|3DES|TDEA|DESede|RC2|RC4|Blowfish|ECB|TLSv?1\.[01]|SSLv?[23])\b", re.I)
+
+          rows, assets = [], {}
+          files = sorted(glob.glob("cbom/**/*.json", recursive=True))
+          files = [f for f in files if not f.endswith("cbom-findings.json")]
+          for f in files:
+              try:
+                  bom = json.load(open(f))
+              except Exception:
+                  continue
+              for c in bom.get("components", []) or []:
+                  if c.get("type") != "cryptographic-asset":
+                      continue
+                  cp = c.get("cryptoProperties", {}) or {}
+                  name = c.get("name", "?")
+                  atype = cp.get("assetType", "?")
+                  level = (cp.get("algorithmProperties") or {}).get("nistQuantumSecurityLevel")
+                  prim = (cp.get("algorithmProperties") or {}).get("primitive", "")
+                  status = "ok"
+                  if WEAK.search(name):
+                      status = "weak"
+                  elif level == 0 or QUANTUM_VULN.search(name):
+                      status = "quantum-vulnerable"
+                  locs = []
+                  for o in ((c.get("evidence") or {}).get("occurrences") or []):
+                      loc = o.get("location", "")
+                      if o.get("line"):
+                          loc += f":{o['line']}"
+                      locs.append(loc)
+                  key = (name, atype)
+                  a = assets.setdefault(key, {"name": name, "type": atype, "primitive": prim,
+                                              "level": level, "status": status, "locs": set(), "src": set()})
+                  a["locs"].update(locs)
+                  a["src"].add(os.path.basename(f))
+
+          total = len(assets)
+          qv = [a for a in assets.values() if a["status"] == "quantum-vulnerable"]
+          weak = [a for a in assets.values() if a["status"] == "weak"]
+
+          icon = {"weak": "🔴 weak", "quantum-vulnerable": "🟠 quantum-vulnerable", "ok": "🟢 ok"}
+          order = {"weak": 0, "quantum-vulnerable": 1, "ok": 2}
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("## Cryptographic Bill of Materials\n\n")
+              s.write(f"CBOM files: {len(files)} &nbsp;|&nbsp; unique crypto assets: **{total}** &nbsp;|&nbsp; "
+                      f"weak: **{len(weak)}** &nbsp;|&nbsp; quantum-vulnerable: **{len(qv)}**\n\n")
+              if total:
+                  s.write("| Status | Asset | Type | Primitive | NIST Q-level | Locations (first 3) |\n|---|---|---|---|---|---|\n")
+                  for a in sorted(assets.values(), key=lambda x: (order[x["status"]], x["name"])):
+                      locs = ", ".join(f"`{l}`" for l in sorted(a["locs"])[:3]) or "-"
+                      lvl = "-" if a["level"] is None else a["level"]
+                      s.write(f"| {icon[a['status']]} | {a['name']} | {a['type']} | {a['primitive']} | {lvl} | {locs} |\n")
+              else:
+                  s.write("_No cryptographic assets detected._\n")
+
+          # Machine-readable findings for downstream use
+          json.dump([{**a, "locs": sorted(a["locs"]), "src": sorted(a["src"])} for a in assets.values()],
+                    open("cbom/cbom-findings.json", "w"), indent=2)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"total={total}\nweak={len(weak)}\nqv={len(qv)}\n")
+
+      - name: Upload consolidated CBOM bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cbom-bundle
+          path: cbom/
+          retention-days: 90
+
+      # Attestation: bind the main CBOM to a git archive of the exact commit.
+      - name: Create source archive (attestation subject)
+        if: github.event_name != 'pull_request' && hashFiles('cbom/cbom.json') != ''
+        run: git archive --format=tar.gz -o source.tar.gz HEAD
+
+      - name: Attest CBOM
+        if: github.event_name != 'pull_request' && hashFiles('cbom/cbom.json') != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: source.tar.gz
+          sbom-path: cbom/cbom.json
+
+      - name: Upload CBOMs to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          files=()
+          for f in cbom/cbom.json cbom/cbom-cdxgen.json cbom/cbom-findings.json; do
+            [ -f "$f" ] && files+=("$f")
+          done
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          fi
+
+      - name: Quantum-safety gate
+        if: env.FAIL_ON_QV == 'true' && (steps.analyse.outputs.weak != '0' || steps.analyse.outputs.qv != '0')
+        env:
+          WEAK: ${{ steps.analyse.outputs.weak }}
+          QV: ${{ steps.analyse.outputs.qv }}
+        run: |
+          echo "::error::Found ${WEAK} weak and ${QV} quantum-vulnerable crypto assets. See the job summary."
+          exit 1
