@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
       actions: read          # list and download the build run's artifacts
-    uses: ./.github/workflows/build-licenses.yml
+    uses: ./.github/workflows/license-src.yml
     with:
       source: build-artifact
       run-id: ${{ format('{0}', github.event.workflow_run.id) }}
