@@ -1,0 +1,163 @@
+# .github/workflows/licenses.yml
+#
+# Enumerates every license in a repository, whatever language it is written in.
+# No custom script: Trivy finds the licenses, jq formats them, gh reads
+# GitHub's own license detection.
+#
+# What is reported:
+#   - repository license      GitHub's detection of the top-level LICENSE (SPDX id)
+#   - license files           LICENSE / COPYING / NOTICE ... anywhere in the tree
+#   - source file headers     license headers / SPDX-License-Identifier lines in code
+#   - dependency licenses     from manifests and lock files: Maven, Gradle, npm, yarn,
+#                             pnpm, pip/poetry/uv, Go modules, Cargo, NuGet, Composer,
+#                             Bundler, CocoaPods, Swift, Conan, ...
+#   each with Trivy's category: forbidden / restricted / reciprocal / notice /
+#   permissive / unencumbered / unknown
+#
+# Outputs (artifact "licenses-<repo>-<commit>"):
+#   licenses.csv          one row per finding: type, license, category, severity, package, path
+#   licenses-trivy.json   raw Trivy report
+#   job summary           repository license + count per license + blocked findings
+#
+# Run it from: Actions > Licenses > Run workflow (manual trigger only)
+
+name: Licenses (Source)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to scan (blank = selected branch)"
+        required: false
+        default: ""
+      scan-file-headers:
+        description: "Also read license headers in every source file (slower on big repos)"
+        type: boolean
+        default: true
+      fail-on-category:
+        description: "Fail if a license is in this category or stricter"
+        type: choice
+        options: [none, forbidden, restricted, reciprocal]
+        default: none
+      retention-days:
+        description: "Days to keep the license report artifact"
+        required: false
+        default: "90"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: licenses-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCAN_HEADERS: ${{ inputs.scan-file-headers }}
+  FAIL_ON: ${{ inputs.fail-on-category }}
+
+jobs:
+  licenses:
+    name: Enumerate licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Third-party actions pinned to commit SHAs (trivy-action tags were
+      # hijacked in March 2026, CVE-2026-33634).
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve scanned commit
+        id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Repository license (GitHub detection)
+        id: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          spdx=$(gh api "repos/${GITHUB_REPOSITORY}/license" --jq '.license.spdx_id + " (" + .path + ")"' 2>/dev/null || echo "none detected")
+          echo "license=$spdx" >> "$GITHUB_OUTPUT"
+          echo "Repository license: $spdx"
+
+      - name: Trivy license scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_LICENSE_FULL: ${{ env.SCAN_HEADERS }}   # license files + source headers
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: license
+          format: json
+          output: licenses-trivy.json
+          exit-code: "0"
+
+      - name: Build license list (CSV)
+        run: |
+          jq -r '
+            ["type","license","category","severity","package","path"],
+            ( .Results[]? as $r
+              | $r.Licenses[]?
+              | [ (if $r.Class == "license-file" then (if (.FilePath | test("(?i)(^|/)(licen[cs]e|copying|notice)[^/]*$")) then "license-file" else "file-header" end) else "dependency" end),
+                  .Name, (.Category // "unknown"), (.Severity // ""),
+                  (.PkgName // ""), (if (.FilePath // "") != "" then .FilePath else $r.Target end) ] )
+            | @csv' licenses-trivy.json > licenses.csv
+          echo "$(($(wc -l < licenses.csv) - 1)) license findings"
+
+      - name: Job summary
+        if: always()
+        env:
+          REPO_LICENSE: ${{ steps.repo.outputs.license }}
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          [ -f licenses-trivy.json ] || exit 0
+          {
+            echo "### Licenses in \`${GITHUB_REPOSITORY}\` @ \`${SHA::12}\`"
+            echo ""
+            echo "**Repository license (GitHub):** \`${REPO_LICENSE}\`"
+            echo ""
+            echo "| License | Category | License files | File headers | Dependencies |"
+            echo "|---|---|---|---|---|"
+            jq -r '
+              [ .Results[]? as $r | $r.Licenses[]?
+                | {name: .Name, cat: (.Category // "unknown"),
+                   t: (if $r.Class != "license-file" then "dep"
+                       elif (.FilePath | test("(?i)(^|/)(licen[cs]e|copying|notice)[^/]*$")) then "file"
+                       else "hdr" end)} ]
+              | group_by(.name)
+              | sort_by(-length)[]
+              | "| \(.[0].name) | \(.[0].cat) | \(map(select(.t=="file"))|length) | \(map(select(.t=="hdr"))|length) | \(map(select(.t=="dep"))|length) |"
+            ' licenses-trivy.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: License policy gate
+        if: env.FAIL_ON != 'none'
+        run: |
+          case "$FAIL_ON" in
+            forbidden)  blocked='["forbidden"]' ;;
+            restricted) blocked='["forbidden","restricted"]' ;;
+            reciprocal) blocked='["forbidden","restricted","reciprocal"]' ;;
+          esac
+          hits=$(jq -r --argjson b "$blocked" '
+            .Results[]? as $r | $r.Licenses[]?
+            | select((.Category // "") as $c | $b | index($c))
+            | "\(.Category): \(.Name) - \(if (.PkgName // "") != "" then .PkgName elif (.FilePath // "") != "" then .FilePath else $r.Target end)"' licenses-trivy.json)
+          if [ -n "$hits" ]; then
+            { echo ""; echo "**Blocked licenses ($FAIL_ON or stricter):**"; echo '```'; echo "$hits"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "$hits" | while read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          echo "No licenses in blocked categories."
+
+      - name: Upload license report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licenses-${{ github.event.repository.name }}-${{ steps.sha.outputs.sha }}
+          path: |
+            licenses.csv
+            licenses-trivy.json
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention-days }}
