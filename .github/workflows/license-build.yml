@@ -1,0 +1,48 @@
+# .github/workflows/build-licenses-after-build.yml
+#
+# Runs the license scan of the built GraalVM distribution automatically after
+# every successful "Build GraalVM (release)" run (build-graalvm-release.yml),
+# and writes one license SBOM (CycloneDX + SPDX) per built platform.
+#
+# The scan itself lives in build-licenses.yml ("Build license SBOM"), which
+# can still be run by hand; this workflow only triggers it for the build that
+# just finished.
+#
+# Notes:
+#   - workflow_run only fires for workflow files on the default branch, and only
+#     for top-level build runs (not when the build is called from another workflow).
+#   - Builds from forks are skipped.
+#   - Policy gate: set the repository variable LICENSE_FAIL_ON to forbidden,
+#     restricted or reciprocal to fail on those licenses (default: report only).
+#   - Output artifacts: "build-license-sbom-build-<build run id>-<platform>" on this run.
+
+name: Build license SBOM (after build)
+
+on:
+  workflow_run:
+    workflows: ["Build GraalVM (release)"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-license-sbom-after-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  licenses:
+    name: License SBOM of build ${{ github.event.workflow_run.id }}
+    # Only successful builds of this repository's own code
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read          # list and download the build run's artifacts
+    uses: ./.github/workflows/build-licenses.yml
+    with:
+      source: build-artifact
+      run-id: ${{ format('{0}', github.event.workflow_run.id) }}
+      fail-on-category: ${{ vars.LICENSE_FAIL_ON || 'none' }}
+      retention-days: "90"
