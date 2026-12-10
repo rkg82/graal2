@@ -29,11 +29,11 @@
 #      it as a workflow artifact and optionally attaches it to a release
 #
 
-name: Build SBOM (Release)
+name: SBOM from Build
 
 on:
   workflow_run:
-    workflows: ["Build GraalVM (release)", "Build GraalVM"]
+    workflows: ["Build GraalVM"]
     types: [completed]
   workflow_dispatch:
     inputs:
