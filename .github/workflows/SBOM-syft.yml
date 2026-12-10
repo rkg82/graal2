@@ -10,7 +10,7 @@
 #   - release published       -> generate, scan, attest, upload to the release
 #   - manual (workflow_dispatch) / reusable (workflow_call)
 
-name: SBOM-Syft
+name: SBOM from Source
 
 on:
   push:
