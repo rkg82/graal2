@@ -1,0 +1,336 @@
+# .github/workflows/build-licenses-after-graalvm-build.yml
+#
+# License scan of the *built* GraalVM distribution, run automatically after every
+# successful "Build GraalVM" run (build-graalvm.yml). Writes one license SBOM
+# (CycloneDX 1.6 + SPDX 2.3) per GraalVM archive the build uploaded: the "graalvm"
+# artifact (linux-x64), or "graalvm-<platform>" artifacts if the build makes several.
+#
+# Independent and self-contained: does not call any other workflow and does not
+# depend on build-licenses.yml or build-licenses-after-build.yml (which handles
+# "Build GraalVM (release)").
+#
+# Per platform:
+#   1. download the build's GraalVM archive (.tar.gz/.tgz/.zip), extract it, read its `release` file
+#   2. Syft: inventory of what was built, with licenses from jar metadata
+#   3. Trivy (rootfs, --license-full): package licenses + every shipped license file
+#   4. jq merge into one CycloneDX SBOM (root = distribution with its LICENSE,
+#      licenses filled in from Trivy, one "file" component per license file), Syft -> SPDX
+#   5. job summary, optional policy gate, artifact upload
+#
+# Notes:
+#   - workflow_run only fires for workflow files on the default branch, and only
+#     for top-level build runs: not when build-graalvm.yml is called from the
+#     spring/quarkus/micronaut test workflows.
+#   - Failed builds and builds from forks are skipped.
+#   - Policy gate: set the repository variable LICENSE_FAIL_ON to forbidden,
+#     restricted or reciprocal to fail on those licenses (default: report only).
+#   - Output artifacts: "build-license-sbom-build-<build run id>-<platform>" on this run.
+
+name: Build license SBOM (after Build GraalVM)
+
+on:
+  workflow_run:
+    workflows: ["Build GraalVM"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-license-sbom-after-graalvm-build-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+env:
+  FAIL_ON: ${{ vars.LICENSE_FAIL_ON || 'none' }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    # Only successful builds of this repository's own code
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      actions: read            # find build runs and their artifacts
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      run-id: ${{ steps.plan.outputs.run-id }}
+    steps:
+      - name: Resolve build and platform matrix
+        id: plan
+        env:
+          SOURCE: build-artifact
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ARTIFACT_NAME: ""
+          TAG: ""
+          PLATFORMS: ""
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$SOURCE" = "build-artifact" ]; then
+            if [ -z "$RUN_ID" ]; then
+              RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build-graalvm.yml \
+                         --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+              [ -n "$RUN_ID" ] || { echo "::error::No successful 'Build GraalVM' run found"; exit 1; }
+              echo "Using latest successful build run: $RUN_ID"
+            fi
+            names=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
+                      --jq '[.artifacts[] | select(.expired | not) | .name]')
+            m=$(jq -c --arg want "$ARTIFACT_NAME" '
+                  map(select(if $want != "" then . == $want else test("^graalvm(-[a-z0-9]+-[a-z0-9]+)?$") end))
+                  | map({artifact: ., platform: (if . == "graalvm" then "linux-x64" else sub("^graalvm-"; "") end)})' <<<"$names")
+            [ "$(jq length <<<"$m")" -gt 0 ] || { echo "::error::No GraalVM archive artifacts (graalvm / graalvm-<platform>) in run $RUN_ID (found: $names)"; exit 1; }
+          else
+            [[ "$TAG" =~ ^jdk-[0-9][0-9.]*$ ]] || { echo "::error::release-tag must look like jdk-25.0.2"; exit 1; }
+            m=$(jq -cn --arg p "$PLATFORMS" '$p | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | map({platform: ., artifact: ""})')
+          fi
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+          echo "run-id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          jq . <<<"$m"
+
+  sbom:
+    name: License SBOM (${{ matrix.platform }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read            # download artifacts from the build run
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      SOURCE: build-artifact
+      RUN_ID: ${{ needs.plan.outputs.run-id }}
+    steps:
+      # ---- 1. Get and extract the build ------------------------------------
+      - name: Download build artifact
+        if: env.SOURCE == 'build-artifact'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+          path: build-artifact
+
+      - name: Locate build artifact archive
+        if: env.SOURCE == 'build-artifact'
+        run: |
+          f=$(find build-artifact -maxdepth 2 -type f \( -name '*.tgz' -o -name '*.tar.gz' -o -name '*.zip' \) | head -n1)
+          [ -n "$f" ] || { echo "::error::No archive found in artifact"; ls -R build-artifact; exit 1; }
+          case "$f" in
+            *.zip) ext=zip ;;
+            *)     ext=tar.gz ;;
+          esac
+          name="graalvm-build-${RUN_ID}_${PLATFORM}.${ext}"
+          mv "$f" "$name"
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+
+      - name: Extract archive and read release metadata
+        id: meta
+        run: |
+          mkdir dist
+          case "$ARCHIVE" in
+            *.zip) unzip -q "$ARCHIVE" -d dist ;;
+            *)     tar -xzf "$ARCHIVE" -C dist ;;
+          esac
+          rel=$(find dist -maxdepth 4 -type f -name release | head -n1)
+          [ -n "$rel" ] || { echo "::error::No 'release' file found in distribution"; exit 1; }
+          get() { tr -d '\r' < "$rel" | sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}$/\1/p" | head -n1; }
+          commit=$(get SOURCE | tr ' ' '\n' | sed -n 's/^sdk:\([0-9a-f]\{40\}\)$/\1/p' | head -n1)
+          base="${ARCHIVE%.tar.gz}"; base="${base%.tgz}"; base="${base%.zip}"
+          {
+            echo "graal-version=$(get GRAALVM_VERSION)"
+            echo "java-version=$(get JAVA_RUNTIME_VERSION)"
+            echo "commit=$commit"
+            echo "archive-sha256=$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
+            echo "base=${base}-licenses"
+          } >> "$GITHUB_OUTPUT"
+
+      # ---- 2. Inventory of the build (Syft) ---------------------------------
+      - name: Syft scan of the build
+        uses: anchore/sbom-action@v0.24.4
+        env:
+          SYFT_FILE_METADATA_SELECTION: none   # packages, not every file
+        with:
+          path: dist
+          format: cyclonedx-json
+          output-file: syft.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # ---- 3. Licenses in the build (Trivy) ---------------------------------
+      # Pinned to a commit SHA: trivy-action tags were hijacked in March 2026
+      # (CVE-2026-33634). rootfs = treat dist/ as an installed system, so jars
+      # and other installed packages are analysed, not just lock files.
+      - name: Trivy license scan of the build
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_LICENSE_FULL: "true"           # also classify shipped license files
+        with:
+          scan-type: rootfs
+          scan-ref: dist
+          scanners: license
+          format: json
+          output: trivy-licenses.json
+          exit-code: "0"
+
+      # ---- 4. Merge into one SBOM -------------------------------------------
+      - name: Merge licenses into CycloneDX
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+          GV: ${{ steps.meta.outputs.graal-version }}
+          JV: ${{ steps.meta.outputs.java-version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          SHA: ${{ steps.meta.outputs.archive-sha256 }}
+        run: |
+          jq -n --slurpfile bom syft.cdx.json --slurpfile tv trivy-licenses.json \
+             --arg gv "$GV" --arg jv "$JV" --arg commit "$COMMIT" --arg sha "$SHA" \
+             --arg platform "$PLATFORM" --arg archive "$ARCHIVE" '
+            # SPDX ids Trivy commonly reports; anything else becomes a license *name*
+            def spdx_ids: ["0BSD","Apache-1.1","Apache-2.0","Artistic-2.0","BSD-1-Clause","BSD-2-Clause",
+              "BSD-3-Clause","BSL-1.0","CC-BY-4.0","CC0-1.0","CDDL-1.0","CDDL-1.1","EPL-1.0","EPL-2.0",
+              "GPL-2.0","GPL-2.0-only","GPL-2.0-or-later","GPL-3.0","GPL-3.0-only","GPL-3.0-or-later",
+              "ICU","IJG","ISC","LGPL-2.0-only","LGPL-2.1","LGPL-2.1-only","LGPL-2.1-or-later","LGPL-3.0",
+              "LGPL-3.0-only","LGPL-3.0-or-later","MIT","MIT-0","MPL-1.1","MPL-2.0","NCSA","OpenSSL",
+              "PSF-2.0","Python-2.0","Unicode-3.0","Unicode-DFS-2015","Unicode-DFS-2016","Unlicense",
+              "UPL-1.0","W3C","X11","Zlib","libpng-2.0","FTL","curl"];
+            def lic($n): if (spdx_ids | index($n)) then {license: {id: $n, acknowledgement: "concluded"}}
+                         else {license: {name: $n, acknowledgement: "concluded"}} end;
+            def licfile: test("(?i)(^|/)(licen[cs]e|copying|notice|copyright|third[_-]?party|additional_license_info|assembly_exception)[^/]*$|(^|/)legal/");
+
+            ($tv[0].Results // []) as $res
+            # package name -> licenses (Trivy names jars "groupId:artifactId")
+            | ([ $res[] | select(.Class != "license-file") | .Licenses[]? | select((.PkgName // "") != "") ]
+               | group_by(.PkgName) | map({key: .[0].PkgName, value: (map(.Name) | unique)}) | from_entries) as $pkg
+            # shipped license files -> licenses
+            | ([ $res[] | select(.Class == "license-file") | .Licenses[]? | select((.FilePath // "") | licfile) ]
+               | group_by(.FilePath)
+               | map({path: .[0].FilePath, names: (map(.Name) | unique), cats: (map(.Category // "unknown") | unique)})) as $files
+            # top-level LICENSE of the distribution (dist/<home>/LICENSE*)
+            | ([ $files[] | select(.path | test("^(\\./)?([^/]+/)?LICEN[CS]E[^/]*$"; "i")) | .names[] ] | unique) as $rootlic
+
+            | $bom[0]
+            | .metadata.component = ({
+                type: "application",
+                "bom-ref": "graalvm-community-jdk",
+                supplier: {name: "GraalVM Community"},
+                name: "graalvm-community-jdk",
+                version: $gv,
+                hashes: [{alg: "SHA-256", content: $sha}],
+                properties: [
+                  {name: "graal:platform", value: $platform},
+                  {name: "graal:archive", value: $archive},
+                  {name: "graal:java-runtime-version", value: $jv},
+                  {name: "git:commit", value: $commit}
+                ]
+              } + (if ($rootlic | length) > 0 then {licenses: ($rootlic | map(lic(.)))} else {} end))
+            | .components = (
+                [ (.components // [])[]
+                  | . as $c
+                  | if ((.licenses // []) | length) == 0 then
+                      ([ (($c.group // "") + ":" + $c.name), $c.name ] | map($pkg[.] // empty) | .[0]) as $found
+                      | if $found then
+                          .licenses = ($found | map(lic(.)))
+                          | .properties = ((.properties // []) + [{name: "license:source", value: "trivy"}])
+                        else . end
+                    else . end ]
+                + [ $files[]
+                    | { type: "file",
+                        "bom-ref": ("license-file:" + .path),
+                        name: .path,
+                        licenses: (.names | map(lic(.))),
+                        properties: [{name: "license:category", value: (.cats | join(","))},
+                                     {name: "license:source", value: "trivy"}] } ] )
+          ' > "${BASE}.cdx.json"
+
+      - name: Install Syft (for SPDX conversion)
+        id: syft
+        uses: anchore/sbom-action/download-syft@v0.24.4
+
+      - name: Convert to SPDX
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          "$SYFT" convert "${BASE}.cdx.json" -o "spdx-json=${BASE}.spdx.json"
+
+      # ---- 5. Summary, gate, upload -----------------------------------------
+      - name: Job summary
+        if: always()
+        env:
+          BASE: ${{ steps.meta.outputs.base }}
+        run: |
+          f="${BASE}.cdx.json"
+          [ -f "$f" ] || exit 0
+          {
+            echo "### ${PLATFORM}: GraalVM ${{ steps.meta.outputs.graal-version }} (Java ${{ steps.meta.outputs.java-version }})"
+            echo ""
+            echo "- Archive: \`${ARCHIVE}\` (sha256 \`${{ steps.meta.outputs.archive-sha256 }}\`)"
+            echo "- Distribution license: \`$(jq -r '[.metadata.component.licenses[]? | .license.id // .license.name] | join(" AND ") | if . == "" then "not found" else . end' "$f")\`"
+            echo ""
+            echo "| | Count |"
+            echo "|---|---|"
+            echo "| Components (packages) | $(jq '[.components[] | select(.type != "file")] | length' "$f") |"
+            echo "| ... with a license | $(jq '[.components[] | select(.type != "file" and ((.licenses // []) | length) > 0)] | length' "$f") |"
+            echo "| ... license added from Trivy | $(jq '[.components[] | select(.type != "file" and any(.properties[]?; .name == "license:source"))] | length' "$f") |"
+            echo "| Shipped license files | $(jq '[.components[] | select(.type == "file")] | length' "$f") |"
+            echo ""
+            echo "<details><summary>Licenses in the build</summary>"
+            echo ""
+            echo "| License | Components | License files |"
+            echo "|---|---|---|"
+            jq -r '
+              [ .components[] | .type as $t | (.licenses // [])[]
+                | {n: (.license.id // .license.name // .expression), t: $t} ]
+              | group_by(.n) | sort_by(-length)[]
+              | "| \(.[0].n) | \(map(select(.t != "file")) | length) | \(map(select(.t == "file")) | length) |"' "$f"
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "<details><summary>Components without a license</summary>"
+            echo ""
+            jq -r '.components[] | select(.type != "file" and ((.licenses // []) | length) == 0)
+                   | "- \(.purl // .name)\(if .version then " " + .version else "" end)"' "$f" | head -n 200
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: License policy gate
+        if: env.FAIL_ON != 'none'
+        env:
+          FAIL_ON: ${{ env.FAIL_ON }}
+        run: |
+          case "$FAIL_ON" in
+            forbidden)  blocked='["forbidden"]' ;;
+            restricted) blocked='["forbidden","restricted"]' ;;
+            reciprocal) blocked='["forbidden","restricted","reciprocal"]' ;;
+          esac
+          # GraalVM itself is GPL-2.0 + Classpath exception ("restricted" in Trivy):
+          # the distribution's own top-level LICENSE is not gated.
+          hits=$(jq -r --argjson b "$blocked" '
+            .Results[]? as $r | $r.Licenses[]?
+            | select((.Category // "") as $c | $b | index($c))
+            | select(((.FilePath // "") | test("^(\\./)?([^/]+/)?LICEN[CS]E[^/]*$"; "i")) | not)
+            | "\(.Category): \(.Name) - \(if (.PkgName // "") != "" then .PkgName elif (.FilePath // "") != "" then .FilePath else $r.Target end)"
+            ' trivy-licenses.json | sort -u)
+          if [ -n "$hits" ]; then
+            { echo ""; echo "**Blocked licenses ($FAIL_ON or stricter):**"; echo '```'; echo "$hits"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "$hits" | head -n 50 | while read -r l; do echo "::error::$l"; done
+            exit 1
+          fi
+          echo "No licenses in blocked categories."
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-license-sbom-${{ format('build-{0}', needs.plan.outputs.run-id) }}-${{ matrix.platform }}
+          path: |
+            ${{ steps.meta.outputs.base }}.cdx.json
+            ${{ steps.meta.outputs.base }}.spdx.json
+            trivy-licenses.json
+          if-no-files-found: warn
+          retention-days: "90"
