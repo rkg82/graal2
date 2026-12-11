@@ -21,7 +21,7 @@
 #
 # Run it from: Actions > Licenses > Run workflow (manual trigger only)
 
-name: Licenses (Source)
+name: Licenses Scan from Source
 
 on:
   workflow_dispatch:
